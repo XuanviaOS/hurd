@@ -103,7 +103,6 @@ int use_xattr_translator_records = 1;
 
 enum { REPLAY_JOURNAL = 256 };
 static int replay_journal;
-static struct argp startup_argp;
 
 /* Ext2fs-specific options.  */
 static const struct argp_option
@@ -116,8 +115,6 @@ options[] =
   },
   {"no-xattr-translator-records", NO_XATTR_TRANSLATOR_RECORDS, 0, 0,
    "Do not store translator records in extended attributes (legacy)"},
-  {"replay-journal", REPLAY_JOURNAL, 0, 0,
-   "Replay a supported ext3 journal at startup (requires exclusive store access)"},
 #ifdef ALTERNATE_SBLOCK
   /* XXX This is not implemented.  */
   {"sblock", 'S', "BLOCKNO", 0,
@@ -136,7 +133,6 @@ parse_opt (int key, char *arg, struct argp_state *state)
   {
     int debug_flag;
     int use_xattr_translator_records;
-    int replay_journal;
 #ifdef ALTERNATE_SBLOCK
     unsigned int sb_block;
 #endif
@@ -149,11 +145,6 @@ parse_opt (int key, char *arg, struct argp_state *state)
       break;
     case NO_XATTR_TRANSLATOR_RECORDS:
       values->use_xattr_translator_records = 0;
-      break;
-    case REPLAY_JOURNAL:
-      if (state->root_argp != &startup_argp)
-	return EINVAL;
-      values->replay_journal = 1;
       break;
 #ifdef ALTERNATE_SBLOCK
     case 'S':
@@ -192,8 +183,6 @@ parse_opt (int key, char *arg, struct argp_state *state)
 	}
 
       use_xattr_translator_records = values->use_xattr_translator_records;
-      if (state->root_argp == &startup_argp)
-	replay_journal = values->replay_journal;
       break;
 
     default:
@@ -224,9 +213,28 @@ diskfs_append_args (char **argz, size_t *argz_len)
   return err;
 }
 
+static const struct argp_option replay_options[] =
+{
+  {"replay-journal", REPLAY_JOURNAL, 0, 0,
+   "Replay a supported ext3 journal at startup (requires exclusive store access)"},
+  {0}
+};
+
+static error_t
+parse_replay_opt (int key, char *arg, struct argp_state *state)
+{
+  if (key != REPLAY_JOURNAL)
+    return ARGP_ERR_UNKNOWN;
+
+  replay_journal = 1;
+  return 0;
+}
+
+static const struct argp replay_argp = {replay_options, parse_replay_opt};
+
 /* Add our startup arguments to the standard diskfs set.  */
 static const struct argp_child startup_children[] =
-  {{&diskfs_store_startup_argp}, {0}};
+  {{&diskfs_store_startup_argp}, {&replay_argp}, {0}};
 static struct argp startup_argp = {options, parse_opt, 0, 0, startup_children};
 
 /* Similarly at runtime.  */
