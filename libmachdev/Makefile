@@ -19,8 +19,8 @@ dir := libmachdev
 makemode := library
 libname = libmachdev
 
-SRCS = ds_routines.c trivfs_server.c startup_notifyServer.c \
-       deviceServer.c mach_i386Server.c
+SRCS = ds_routines.c trivfs_server.c startup_notifyServer.c deviceServer.c \
+       $(if $(x86-host),mach_i386Server.c)
 
 LCLHDRS = machdev.h machdev-device_emul.h machdev-dev_hdr.h mach_device.h trivfs_server.h
 installhdrs = machdev.h machdev-device_emul.h machdev-dev_hdr.h

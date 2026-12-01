@@ -33,7 +33,9 @@
 #include <hurd/paths.h>
 #include <hurd/startup.h>
 #include <hurd.h>
+#if defined (__i386__) || defined (__x86_64__)
 #include <mach/machine/mach_i386.h>
+#endif
 #include <device/device.h> /* mach console */
 
 #include "libdiskfs/diskfs.h"
@@ -41,7 +43,9 @@
 #include "device_S.h"
 #include "libports/notify_S.h"
 #include "fsys_S.h"
+#if defined (__i386__) || defined (__x86_64__)
 #include "mach_i386_S.h"
+#endif
 
 #include "trivfs_server.h"
 #include "libmachdev/machdev.h"
@@ -140,6 +144,7 @@ trivfs_append_args (struct trivfs_control *fsys, char **argz, size_t *argz_len)
 }
 
 
+#if defined (__i386__) || defined (__x86_64__)
 kern_return_t
 S_i386_set_ldt (mach_port_t target_thread,
                        int first_selector,
@@ -202,6 +207,7 @@ S_i386_io_perm_create (mach_port_t master_port,
 
   return i386_io_perm_create (_hurd_device_master, from, to, io_perm);
 }
+#endif
 
 kern_return_t
 trivfs_S_fsys_startup (mach_port_t bootport,
@@ -530,7 +536,9 @@ demuxer (mach_msg_header_t *inp, mach_msg_header_t *outp)
   mig_routine_t routine;
   if ((routine = device_server_routine (inp)) ||
       (routine = ports_notify_server_routine (inp)) ||
+#if defined (__i386__) || defined (__x86_64__)
       (routine = mach_i386_server_routine (inp)) ||
+#endif
       (routine = startup_notify_server_routine (inp)) ||
       (routine = NULL, trivfs_demuxer (inp, outp)))
     {

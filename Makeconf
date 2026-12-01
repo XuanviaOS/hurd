@@ -90,6 +90,8 @@ include $(..)config.make
 configured = yes
 endif
 
+x86-host = $(filter i386 x86_64,$(asm_syntax))
+
 # --enable-mutex-debug, once config.make has set mutex-debug.  In CFLAGS,
 # not CPPFLAGS, which also preprocesses the MIG definitions.
 ifeq ($(mutex-debug),yes)

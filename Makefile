@@ -37,7 +37,7 @@ lib-subdirs = libshouldbeinlibc libihash libiohelp libports \
 # Hurd programs
 prog-subdirs = auth proc exec term \
 	       ext2fs isofs tmpfs fatfs \
-	       storeio pflocal pfinet defpager mach-defpager \
+	       storeio pflocal defpager mach-defpager \
 	       login daemons boot console \
 	       hostmux usermux ftpfs trans \
 	       console-client utils sutils libfshelp-tests \
@@ -47,8 +47,15 @@ prog-subdirs = auth proc exec term \
 	       init \
 	       devnode \
 	       eth-multiplexer \
-	       shutdown \
-	       rtc
+	       shutdown
+
+ifeq ($(HAVE_PFINET),yes)
+prog-subdirs += pfinet
+endif
+
+ifneq ($(x86-host),)
+prog-subdirs += rtc
+endif
 
 ifeq ($(HAVE_LIBRUMP),yes)
 prog-subdirs += rumpdisk rumpnet
@@ -62,12 +69,14 @@ ifeq ($(HAVE_LIBLWIP),yes)
 prog-subdirs += lwip
 endif
 
+ifneq ($(x86-host),)
 ifeq ($(HAVE_LIBPCIACCESS),yes)
 prog-subdirs += pci-arbiter
 endif
 
 ifeq ($(HAVE_LIBACPICA),yes)
 prog-subdirs += acpi
+endif
 endif
 
 # Other directories
@@ -90,6 +99,17 @@ $(subdirs): version.h
 ## similar sorts of things
 
 all: $(lib-subdirs) $(working-prog-subdirs)
+
+core-prog-subdirs = auth proc exec startup ext2fs term init procfs
+core-lib-subdirs = libdiskfs libfshelp libihash libiohelp libnetfs libpager \
+		   libports libps libshouldbeinlibc libstore libtrivfs
+
+.PHONY: core install-core
+core: $(core-prog-subdirs) daemons
+
+install-core: core
+	$(MAKE) $(addsuffix -install,$(core-lib-subdirs) $(core-prog-subdirs) config)
+	$(MAKE) -C daemons install-core
 
 # Create a distribution tar file.
 
@@ -277,7 +297,7 @@ FORCE:
 	$(MAKE) -C $* install
 
 %-install-headers:
-	$(MAKE) -C $* install-headers
+	$(MAKE) -C $* install-headers no_deps=t
 
 %-TAGS:
 	$(MAKE) -C $* TAGS no_deps=t

@@ -35,6 +35,9 @@ INSTALL-mail.local-ops = -o root -m 4755
 
 include ../Makeconf
 
+.PHONY: install-core
+install-core: $(addprefix $(DESTDIR)$(installationdir)/,$(filter-out mail.local,$(targets)))
+
 rc: rc.sh
 getty: getty.o ../libshouldbeinlibc/libshouldbeinlibc.a
 mail.local: lmail.o ../libshouldbeinlibc/libshouldbeinlibc.a

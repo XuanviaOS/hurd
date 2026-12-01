@@ -27,9 +27,9 @@ PC_KBD_SO_SRCS = pc-kbd.c kbd-repeat.c
 PC_MOUSE_SO_SRCS = pc-mouse.c
 GENERIC_SPEAKER_SO_SRCS = generic-speaker.c
 CURRENT_VCS_SO_SRCS = current-vcs.c
-SRCS = $(CONSOLE_SRCS) \
-  $(VGA_SO_SRCS) $(PC_KBD_SO_SRCS) $(PC_MOUSE_SO_SRCS) \
-  $(GENERIC_SPEAKER_SO_SRCS) $(CURRENT_VCS_SO_SRCS) $(XKB_SRCS)
+SRCS = $(CONSOLE_SRCS) $(CURRENT_VCS_SO_SRCS) \
+  $(if $(x86-host),$(VGA_SO_SRCS) $(PC_KBD_SO_SRCS) $(PC_MOUSE_SO_SRCS) \
+    $(GENERIC_SPEAKER_SO_SRCS) $(XKB_SRCS))
 
 VPATH += $(srcdir)/xkb
 OBJS = $(addsuffix .o,$(basename $(notdir $(SRCS)))) kdioctlServer.o
@@ -57,7 +57,10 @@ console: $(CONSOLE_SRCS:.c=.o) \
 	../libihash/libihash.a ../libports/libports.a \
 	../libshouldbeinlibc/libshouldbeinlibc.a
 
-modules = vga pc_kbd generic_speaker pc_mouse current_vcs
+modules = current_vcs
+
+ifneq ($(x86-host),)
+modules += vga pc_kbd generic_speaker pc_mouse
 
 vga-CPPFLAGS = -DDEFAULT_VGA_FONT_DIR=\"${datadir}/hurd/\"
 fb-CPPFLAGS = -DDEFAULT_VGA_FONT_DIR=\"${datadir}/hurd/\"
@@ -67,6 +70,7 @@ pc_kbd.so.$(hurd-version): $(patsubst %.c,%_pic.o,$(PC_KBD_SO_SRCS)) \
 	kdioctlServer_pic.o
 pc_mouse.so.$(hurd-version): $(patsubst %.c,%_pic.o,$(PC_MOUSE_SO_SRCS))
 generic_speaker.so.$(hurd-version): $(patsubst %.c,%_pic.o,$(GENERIC_SPEAKER_SO_SRCS))
+endif
 current_vcs.so.$(hurd-version): $(patsubst %.c,%_pic.o,$(CURRENT_VCS_SO_SRCS))
 
 ifneq ($(LIBNCURSESW),)
@@ -98,6 +102,7 @@ $(DESTDIR)$(module-dir)/%: %
 		$^ '-Wl,-(' $($*-LDLIBS) '-Wl,-)'
 
 XKB_SRCS =
+ifneq ($(x86-host),)
 ifeq ($(HAVE_XKBCOMMON),yes)
 XKB_SRCS = xkb/xkb.c xkb/xkbtimer.c
 XKB_UNITS = $(basename $(notdir $(XKB_SRCS)))
@@ -105,4 +110,5 @@ pc_kbd.so.$(hurd-version): $(addsuffix _pic.o,$(XKB_UNITS))
 pc-kbd-CFLAGS = -DXKB_SUPPORT $(XKBCOMMON_CFLAGS)
 $(foreach XKB_UNIT, $(XKB_UNITS), $(eval $(XKB_UNIT)-CFLAGS = $(XKBCOMMON_CFLAGS)))
 pc_kbd-LDLIBS = $(XKBCOMMON_LIBS)
+endif
 endif

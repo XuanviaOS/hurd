@@ -29,6 +29,9 @@ arm*)
 m68k | m680?0)
   asm_syntax=m68k
   ;;
+mips64*)
+  asm_syntax="$host_cpu"
+  ;;
 mips*)
   asm_syntax=mips
   ;;
@@ -50,9 +53,11 @@ sparc*)
 esac
 AC_SUBST(asm_syntax)
 
-test -r "$srcdir/pfinet/linux-src/include/asm-$asm_syntax/checksum.h" || {
-  AC_MSG_WARN([unsupported CPU type $host_cpu])
-}
+AS_IF([test -r "$srcdir/pfinet/linux-src/include/asm-$asm_syntax/checksum.h"],
+  [HAVE_PFINET=yes],
+  [HAVE_PFINET=no
+   AC_MSG_NOTICE([pfinet is unavailable on $host_cpu; use lwIP for networking])])
+AC_SUBST([HAVE_PFINET])
 
 AC_ARG_ENABLE(profile,
 [  --disable-profile	  do not build profiled libraries and programs])
@@ -156,20 +161,19 @@ AC_CACHE_CHECK([for libio],
     [hurd_cv_libio=yes],
     [hurd_cv_libio=no]))
 
-# Check if libc contains these functions.
-AC_CHECK_FUNCS(file_exec_paths exec_exec_paths _hurd_exec_paths)
-AC_CHECK_FUNCS(_hurd_libc_proc_init)
-AC_CHECK_FUNCS(mach_port_set_ktype)
+AS_IF([test "$ac_no_link" != yes], [
+  AC_CHECK_FUNCS([file_exec_paths exec_exec_paths _hurd_exec_paths])
+  AC_CHECK_FUNCS([_hurd_libc_proc_init mach_port_set_ktype file_utimens])
+])
 
 # Compatibility with glibc < 2.28
-AC_CHECK_FUNCS(file_utimens)
 AC_DEFINE([UTIME_NOW],[-1])
 AC_DEFINE([UTIME_OMIT],[-2])
 
 AC_ARG_WITH([libcrypt],
   [AS_HELP_STRING([--without-libcrypt], [disable libcrypt])], , [with_libcrypt=yes])
 
-AS_IF([test "x$with_libcrypt" != xno], [
+AS_IF([test "$ac_no_link" != yes && test "x$with_libcrypt" != xno], [
   AC_CHECK_LIB([crypt], [crypt],
 	       [HAVE_LIBCRYPT=1
 		AC_DEFINE([HAVE_LIBCRYPT], [1], [Use libcrypt])])
@@ -212,7 +216,7 @@ PARTED_LIBS=
 AC_DEFUN([PARTED_FAIL], [
   AC_MSG_FAILURE([Please install required libraries or use --without-parted.])
 ])
-AS_IF([test "x$with_parted" != xno], [
+AS_IF([test "$ac_no_link" != yes && test "x$with_parted" != xno], [
   AC_CHECK_HEADER([parted/parted.h],
     [AC_DEFINE(HAVE_PARTED_PARTED_H)],
     [PARTED_FAIL])
@@ -226,7 +230,7 @@ AC_SUBST([PARTED_LIBS])
 AC_ARG_WITH([libbz2],
   [AS_HELP_STRING([--without-libbz2], [disable libbz2])], , [with_libbz2=yes])
 
-AS_IF([test "x$with_libbz2" != xno], [
+AS_IF([test "$ac_no_link" != yes && test "x$with_libbz2" != xno], [
   AC_CHECK_LIB(bz2, BZ2_bzCompress, [HAVE_LIBBZ2=1], [true])
 ])
 AC_SUBST([HAVE_LIBBZ2])
@@ -234,7 +238,7 @@ AC_SUBST([HAVE_LIBBZ2])
 AC_ARG_WITH([libz],
   [AS_HELP_STRING([--without-libz], [disable libz])], , [with_libz=yes])
 
-AS_IF([test "x$with_libz" != xno], [
+AS_IF([test "$ac_no_link" != yes && test "x$with_libz" != xno], [
   AC_CHECK_LIB(z, deflate, [HAVE_LIBZ=1], [true])
 ])
 AC_SUBST([HAVE_LIBZ])
@@ -242,7 +246,7 @@ AC_SUBST([HAVE_LIBZ])
 AC_ARG_WITH([rump],
   [AS_HELP_STRING([--without-rump], [disable rump])], , [with_rump=yes])
 
-AS_IF([test "x$with_rump" != xno], [
+AS_IF([test "$ac_no_link" != yes && test "x$with_rump" != xno], [
   # Save
   oldLIBS="$LIBS"
 
@@ -291,7 +295,7 @@ AC_MSG_CHECKING(boot store types)
 AC_MSG_RESULT($boot_store_types)
 
 # Check for ncursesw, which is needed for the console-curses client.
-hurd_LIB_NCURSESW
+AS_IF([test "$ac_no_link" != yes], [hurd_LIB_NCURSESW])
 
 # Check for xkbcommon, needed for keyboard mappings.
 PKG_CHECK_MODULES([xkbcommon], [xkbcommon], [have_xkbcommon=yes], [have_xkbcommon=no])

@@ -102,6 +102,7 @@ HAVE_LIBGCRYPT = @HAVE_LIBGCRYPT@
 
 # Whether we found liblwip.
 HAVE_LIBLWIP = @HAVE_LIBLWIP@
+HAVE_PFINET = @HAVE_PFINET@
 
 # Whether we found librump.
 HAVE_LIBRUMP = @HAVE_LIBRUMP@
