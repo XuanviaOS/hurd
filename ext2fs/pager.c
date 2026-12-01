@@ -157,7 +157,8 @@ find_block (struct node *node, vm_offset_t offset,
       pthread_rwlock_rdlock (*lock);
     }
 
-  if (offset + block_size > node->allocsize)
+  if (offset > node->allocsize || node->allocsize - offset < block_size
+      || (offset >> log2_block_size) > UINT32_MAX)
     return EIO;
 
   err = ext2_getblk (node, offset >> log2_block_size, 0, block);
@@ -185,6 +186,7 @@ file_pager_read_page (struct node *node, vm_offset_t page,
   int left = vm_page_size;
   block_t pending_blocks = 0;
   int num_pending_blocks = 0;
+  vm_offset_t page_start = page;
 
   ext2_debug ("reading inode %llu page %lu[%u]",
 	      node->cache_id, page, vm_page_size);
@@ -290,6 +292,13 @@ file_pager_read_page (struct node *node, vm_offset_t page,
 
   if (!err && num_pending_blocks > 0)
     err = do_pending_reads();
+
+  if (!err && ext4_metadata_csum && S_ISDIR (node->dn_stat.st_mode))
+    {
+      err = ext4_check_directory_block (node, *buf, page_start);
+      if (err)
+	free_page_buf (*buf);
+    }
 
   if (!err && partial && !*writelock)
     diskfs_node_disknode (node)->last_page_partially_writable = 1;
@@ -1132,9 +1141,7 @@ disk_cache_init (void)
 
   /* Map the superblock and the block group descriptors.  */
   block_t fixed_first = boffs_block (SBLOCK_OFFS);
-  block_t fixed_last = fixed_first
-    + (round_block ((sizeof *group_desc_image) * groups_count)
-       >> log2_block_size);
+  block_t fixed_last = group_desc_block_end - 1;
   ext2_debug ("%u-%u\n", fixed_first, fixed_last);
   assert_backtrace (fixed_last - fixed_first + 1 <= (block_t)disk_cache_blocks + 3);
   for (block_t i = fixed_first; i <= fixed_last; i++)
@@ -1475,7 +1482,10 @@ create_disk_pager (void)
   if (!disk_pager_bucket)
     ext2_panic ("can't create disk pager bucket: %s", strerror (errno));
   get_hypermetadata ();
+  store_offset_t device_blocks = store->size >> log2_block_size;
   disk_cache_blocks = DISK_CACHE_BLOCKS;
+  if (device_blocks < disk_cache_blocks)
+    disk_cache_blocks = device_blocks;
   disk_cache_size = disk_cache_blocks << log2_block_size;
   diskfs_start_disk_pager (upi, disk_pager_bucket, MAY_CACHE, 1,
 			   disk_cache_size, &disk_cache);

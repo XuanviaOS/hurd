@@ -488,14 +488,28 @@ bptr_offs (void *ptr)
 /* Get the descriptor for block group NUM.  The block group descriptors are
    stored starting in the filesystem block following the super block.
    We cache a pointer into the disk image for easy lookup.  */
-#define group_desc(num)	(&group_desc_image[num])
-extern struct ext2_group_desc *group_desc_image;
+#define group_desc(num) \
+  ((struct ext2_group_desc *) (group_desc_image + (num) * group_desc_stride))
+extern char *group_desc_image;
+extern unsigned int group_desc_stride;
 
 #define group_desc_block (boffs_block (SBLOCK_OFFS) + 1)
-#define group_desc_size (groups_count * sizeof(struct ext2_group_desc))
+#define group_desc_size (groups_count * group_desc_stride)
 #define group_desc_block_end (group_desc_block + boffs_block(round_block(group_desc_size)))
 
 #define inode_group_num(inum) (((inum) - 1) / le32toh (sblock->s_inodes_per_group))
+
+extern int ext4_metadata_csum;
+extern uint32_t ext4_checksum_seed;
+extern uint32_t ext4_crc32c (uint32_t, const void *, size_t);
+extern uint32_t ext4_crc32c_zero (uint32_t, const void *, size_t, size_t, size_t);
+extern uint16_t ext4_get_le16 (const void *);
+extern uint32_t ext4_get_le32 (const void *);
+extern error_t ext4_check_inode (struct node *, const struct ext2_inode *);
+extern error_t ext4_read_xattrs (const struct ext2_inode *, const char *,
+				char *, size_t *);
+extern error_t ext4_check_directory_block (struct node *, const void *,
+					  vm_offset_t);
 
 /* Forward declarations for the following functions that are usually
    inlined.  In case inlining is disabled, or inlining is not

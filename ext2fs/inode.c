@@ -28,6 +28,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <sys/xattr.h>
 
 /* these flags aren't actually defined by a header file yet, so temporarily
@@ -171,14 +172,30 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
   struct disknode *dn = diskfs_node_disknode (np);
   struct ext2_inode *di;
   struct ext2_inode_info *info = &dn->info;
+  int fast_symlink = 0;
 
   ext2_debug ("(%llu)", np->cache_id);
+
+  if (!np->cache_id || np->cache_id > le32toh (sblock->s_inodes_count))
+    return EIO;
 
   err = diskfs_catch_exception ();
   if (err)
     return err;
 
   di = dino_ref (np->cache_id);
+  if (ext4_metadata_csum)
+    {
+      err = ext4_check_inode (np, di);
+      if (err)
+	goto invalid_inode;
+    }
+  if ((le32toh (di->i_flags) & EXT4_EXTENTS_FL)
+      && !EXT2_HAS_INCOMPAT_FEATURE (sblock, EXT4_FEATURE_INCOMPAT_EXTENTS))
+    {
+      err = EIO;
+      goto invalid_inode;
+    }
 
   st->st_fstype = FSTYPE_EXT2FS;
   st->st_fsid = getpid ();	/* This call is very cheap.  */
@@ -252,12 +269,25 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
 
       st->st_mode = le16toh (di->i_mode) & ~S_ITRANS;
 
-      err = ext2_get_xattr (np, "gnu.translator", NULL, &datalen);
+      err = ext4_metadata_csum
+	? ext4_read_xattrs (di, "gnu.translator", NULL, &datalen)
+	: ext2_get_xattr (np, "gnu.translator", NULL, &datalen);
+      if (ext4_metadata_csum && err && err != ENODATA)
+	{
+	  ext2_warning ("cannot read ext4 attributes at inode %" PRIu64 ": %s",
+			np->cache_id, strerror (err));
+	  goto invalid_inode;
+	}
       if (! err && datalen > 0)
 	st->st_mode |= S_IPTRANS;
 
       st->st_uid = le16toh (di->i_uid);
       st->st_gid = le16toh (di->i_gid);
+      if (ext4_metadata_csum)
+	{
+	  st->st_uid |= (uint32_t) le16toh (di->osd2.linux2.l_i_uid_high) << 16;
+	  st->st_gid |= (uint32_t) le16toh (di->osd2.linux2.l_i_gid_high) << 16;
+	}
       st->st_author = st->st_uid;
       np->author_tracks_uid = 1;
     }
@@ -270,7 +300,56 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
   info->i_frag_size = di->i_fsize;
   info->i_osync = 0;
   info->i_file_acl = le32toh (di->i_file_acl);
-  if (S_ISDIR (st->st_mode))
+  if (ext4_metadata_csum)
+    {
+      uint64_t sectors = le32toh (di->i_blocks);
+      uint64_t size = le32toh (di->i_size);
+      if (EXT2_HAS_RO_COMPAT_FEATURE (sblock, EXT4_FEATURE_RO_COMPAT_HUGE_FILE))
+	sectors |= (uint64_t) le16toh (di->osd2.linux2.l_i_blocks_high) << 32;
+      if (info->i_flags & EXT4_HUGE_FILE_FL)
+	sectors <<= log2_stat_blocks_per_fs_block;
+      st->st_blocks = sectors;
+      if (st->st_blocks < 0 || (uint64_t) st->st_blocks != sectors)
+	{
+	  err = EOVERFLOW;
+	  goto invalid_inode;
+	}
+
+      size |= (uint64_t) le32toh (di->i_size_high) << 32;
+      if (size > ((uint64_t) UINT32_MAX + 1) * block_size
+	  || size > (vm_offset_t) -1 - (block_size - 1)
+	  || (S_ISDIR (st->st_mode) && (size > INT32_MAX / 4 || !size || size % block_size)))
+	{
+	  err = EFBIG;
+	  goto invalid_inode;
+	}
+      st->st_size = size;
+      info->i_dir_acl = 0;
+
+      if (S_ISLNK (st->st_mode) && !(info->i_flags & EXT4_EXTENTS_FL))
+	{
+	  unsigned int attr_sectors = info->i_file_acl
+	    ? 1U << log2_stat_blocks_per_fs_block : 0;
+	  fast_symlink = sectors == attr_sectors;
+	  if (fast_symlink && (size >= sizeof info->i_data || !size
+			       || memchr (di->i_block, 0, size)))
+	    {
+	      err = EIO;
+	      goto invalid_inode;
+	    }
+	}
+      if ((S_ISDIR (st->st_mode) || S_ISREG (st->st_mode) || S_ISLNK (st->st_mode))
+	  && !fast_symlink && !(info->i_flags & EXT4_EXTENTS_FL)
+	  && (di->i_block[EXT2_IND_BLOCK] || di->i_block[EXT2_DIND_BLOCK]
+	      || di->i_block[EXT2_TIND_BLOCK] || size > EXT2_NDIR_BLOCKS * block_size))
+	{
+	  ext2_warning ("ext4 indirect block mapping unsupported at inode %" PRIu64,
+			np->cache_id);
+	  err = EOPNOTSUPP;
+	  goto invalid_inode;
+	}
+    }
+  else if (S_ISDIR (st->st_mode))
     info->i_dir_acl = le32toh (di->i_dir_acl);
   else
     {
@@ -299,7 +378,21 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
   dn->last_page_partially_writable = 0;
 
   if (S_ISCHR (st->st_mode) || S_ISBLK (st->st_mode))
-    st->st_rdev = le32toh (di->i_block[0]);
+    {
+      st->st_rdev = le32toh (di->i_block[0]);
+      if (ext4_metadata_csum)
+	{
+	  uint32_t device = le32toh (di->i_block[0]);
+	  if (device)
+	    st->st_rdev = gnu_dev_makedev (device >> 8, device & 0xff);
+	  else
+	    {
+	      device = le32toh (di->i_block[1]);
+	      st->st_rdev = gnu_dev_makedev ((device >> 8) & 0xfff,
+					 (device & 0xff) | ((device >> 12) & 0xfff00));
+	    }
+	}
+    }
   else
     {
       /*
@@ -319,7 +412,8 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
   diskfs_end_catch_exception ();
 
   if (S_ISREG (st->st_mode) || S_ISDIR (st->st_mode)
-      || (S_ISLNK (st->st_mode) && st->st_blocks))
+      || (S_ISLNK (st->st_mode)
+	  && (ext4_metadata_csum ? !fast_symlink : st->st_blocks != 0)))
     {
       unsigned offset;
 
@@ -338,7 +432,10 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
        linux, some devices).  */
     np->allocsize = 0;
 
-  if (!diskfs_check_readonly () && !np->dn_stat.st_gen)
+  if (!np->dn_stat.st_gen
+      && !(EXT2_HAS_COMPAT_FEATURE (sblock, EXT3_FEATURE_COMPAT_HAS_JOURNAL)
+	   && np->cache_id == le32toh (sblock->s_journal_inum))
+      && !diskfs_check_readonly ())
     {
       pthread_spin_lock (&generation_lock);
       if (++next_generation < diskfs_mtime->seconds)
@@ -349,6 +446,11 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
     }
 
   return 0;
+
+invalid_inode:
+  dino_deref (di);
+  diskfs_end_catch_exception ();
+  return err;
 }
 
 /* Return EINVAL if this is not a hurd filesystem and any bits are set in L
@@ -952,7 +1054,8 @@ write_symlink (struct node *node, const char *target)
 static error_t
 read_symlink (struct node *node, char *target)
 {
-  if (node->dn_stat.st_size >= MAX_INODE_SYMLINK)
+  if (node->dn_stat.st_size >= MAX_INODE_SYMLINK
+      || (ext4_metadata_csum && node->allocsize))
     return EINVAL;
 
   memcpy (target, diskfs_node_disknode (node)->info.i_data,

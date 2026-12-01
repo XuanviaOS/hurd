@@ -35,7 +35,9 @@
  *  Goal-directed block allocation by Stephen Tweedie (sct@dcs.ed.ac.uk), 1993
  */
 
+#include <inttypes.h>
 #include <string.h>
+#include <sys/mman.h>
 #include "ext2fs.h"
 
 /* Drop NODE's preallocation window.  Only memory holds it, so this just
@@ -279,6 +281,164 @@ block_getblk (struct node *node, block_t block, int nr, int create, int zero,
   return 0;
 }
 
+struct ext4_extent_header
+{
+  uint16_t magic, entries, capacity, depth;
+  uint32_t generation;
+};
+
+struct ext4_extent_index
+{
+  uint32_t logical, child_low;
+  uint16_t child_high, unused;
+};
+
+struct ext4_extent_leaf
+{
+  uint32_t logical;
+  uint16_t length, physical_high;
+  uint32_t physical_low;
+};
+
+static int
+extent_blocks_valid (uint64_t start, unsigned int length)
+{
+  return start >= group_desc_block_end
+         && start + length <= le32toh (sblock->s_blocks_count);
+}
+
+static error_t
+extent_leaf_lookup (const char *entries, unsigned int count, block_t logical,
+		    uint64_t lower, uint64_t upper, block_t *disk_block)
+{
+  error_t err = EINVAL;
+
+  for (unsigned int entry = 0; entry < count; entry++)
+    {
+      struct ext4_extent_leaf extent;
+      memcpy (&extent, entries + entry * sizeof (extent), sizeof (extent));
+      uint64_t start = le32toh (extent.logical);
+      unsigned int length = le16toh (extent.length);
+      int unwritten = length > 32768;
+      if (unwritten)
+	length -= 32768;
+      uint64_t physical = ((uint64_t) le16toh (extent.physical_high) << 32)
+			  | le32toh (extent.physical_low);
+      if (!length || start < lower || start + length > upper
+	  || !extent_blocks_valid (physical, length))
+	return EIO;
+      lower = start + length;
+      if (!unwritten && logical >= start && logical < lower)
+	{
+	  *disk_block = physical + logical - start;
+	  err = 0;
+	}
+    }
+  return err;
+}
+
+static error_t
+extent_lookup (struct node *node, block_t logical, block_t *disk_block)
+{
+  const struct ext2_inode_info *info = &diskfs_node_disknode (node)->info;
+  const void *tree = info->i_data;
+  size_t size = sizeof (info->i_data);
+  size_t mapped_size = 0;
+  struct ext4_extent_header header;
+  uint64_t lower = 0, upper = UINT64_C (1) << 32;
+  error_t err = EIO;
+
+  memcpy (&header, tree, sizeof (header));
+  int depth = le16toh (header.depth);
+  if (depth > 5)
+    return EIO;
+
+  for (;;)
+    {
+      memcpy (&header, tree, sizeof (header));
+      unsigned int count = le16toh (header.entries);
+      unsigned int capacity = le16toh (header.capacity);
+      if (le16toh (header.magic) != 0xf30a
+	  || le16toh (header.depth) != depth || count > capacity
+	  || capacity > (size - sizeof (header)) / sizeof (struct ext4_extent_leaf))
+	break;
+
+      if (ext4_metadata_csum && mapped_size)
+	{
+	  size_t tail = sizeof (header) + capacity * sizeof (struct ext4_extent_leaf);
+	  if (size - tail < sizeof (uint32_t)
+	      || ext4_crc32c (info->i_checksum_seed, tree, tail)
+		 != ext4_get_le32 (tree + tail))
+	    {
+	      ext2_warning ("ext4 extent block checksum mismatch at inode %" PRIu64,
+			    node->cache_id);
+	      break;
+	    }
+	}
+
+      const char *entries = (const char *) tree + sizeof (header);
+      if (depth == 0)
+	{
+	  err = extent_leaf_lookup (entries, count, logical, lower, upper,
+				    disk_block);
+	  break;
+	}
+
+      uint64_t child = 0, child_lower = lower, child_upper = upper;
+      for (unsigned int entry = 0; entry < count; entry++)
+	{
+	  struct ext4_extent_index index;
+	  memcpy (&index, entries + entry * sizeof (index), sizeof (index));
+	  uint64_t start = le32toh (index.logical);
+	  if (start < lower || start >= upper)
+	    goto out;
+	  lower = start + 1;
+	  if (logical < start)
+	    {
+	      if (child_upper == upper)
+		child_upper = start;
+	      continue;
+	    }
+	  child = ((uint64_t) le16toh (index.child_high) << 32)
+		  | le32toh (index.child_low);
+	  if (!extent_blocks_valid (child, 1))
+	    goto out;
+	  child_lower = start;
+	}
+      if (!child)
+	{
+	  err = count ? EINVAL : EIO;
+	  break;
+	}
+
+      if (mapped_size)
+	munmap ((void *) tree, mapped_size);
+      void *mapped = NULL;
+      mapped_size = 0;
+      err = store_read (store, (store_offset_t) child << log2_dev_blocks_per_fs_block,
+			block_size, &mapped, &mapped_size);
+      tree = mapped;
+      if (err)
+	{
+	  if (err == EINVAL)
+	    err = EIO;
+	  break;
+	}
+      err = EIO;
+      size = mapped_size;
+      if (size != block_size)
+	break;
+      depth--;
+      lower = child_lower;
+      upper = child_upper;
+    }
+
+out:
+  if (mapped_size)
+    munmap ((void *) tree, mapped_size);
+  return err;
+}
+
 /* Returns in DISK_BLOCK the disk block corresponding to BLOCK in NODE.
    If there is no such block yet, but CREATE is true, then it is created,
    otherwise EINVAL is returned.  */
@@ -288,6 +448,30 @@ ext2_getblk (struct node *node, block_t block, int create, block_t *disk_block)
   error_t err;
   block_t indir, b;
   unsigned long addr_per_block = EXT2_ADDR_PER_BLOCK (sblock);
+
+  if (diskfs_node_disknode (node)->info.i_flags & EXT4_EXTENTS_FL)
+    {
+      if (!EXT2_HAS_INCOMPAT_FEATURE (sblock, EXT4_FEATURE_INCOMPAT_EXTENTS))
+	return EIO;
+      if (create)
+	return EROFS;
+      return extent_lookup (node, block, disk_block);
+    }
+
+  if (ext4_metadata_csum)
+    {
+      if (create)
+	return EROFS;
+      if (block >= EXT2_NDIR_BLOCKS)
+	return EIO;
+      block_t physical = le32toh (diskfs_node_disknode (node)->info.i_data[block]);
+      if (!physical)
+	return EINVAL;
+      if (!extent_blocks_valid (physical, 1))
+	return EIO;
+      *disk_block = physical;
+      return 0;
+    }
 
   if (block > EXT2_NDIR_BLOCKS + addr_per_block +
       addr_per_block * addr_per_block +

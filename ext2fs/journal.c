@@ -918,6 +918,8 @@ journal_load_superblock (journal_t *journal)
       jsb->s_max_trans_data = 0;
       jsb->s_checksum_type = 0;
       memset (jsb->s_padding2, 0, sizeof (jsb->s_padding2));
+      jsb->s_num_fc_blks = 0;
+      memset (jsb->s_padding, 0, sizeof (jsb->s_padding));
       jsb->s_checksum = 0;
       memset (jsb->s_users, 0, sizeof (jsb->s_users));
     }
@@ -3210,6 +3212,67 @@ kjournald_thread (void *arg)
   return NULL;
 }
 
+static enum journal_state
+journal_superblock_state (const journal_superblock_t *jsb, off_t file_size)
+{
+  const uint32_t type = be32toh (jsb->s_header[1]);
+  const uint32_t first = be32toh (jsb->s_first);
+  const uint32_t blocks = be32toh (jsb->s_maxlen);
+
+  if (be32toh (jsb->s_header[0]) != JBD2_MAGIC_NUMBER
+      || (type != JBD2_SUPERBLOCK_V1 && type != JBD2_SUPERBLOCK_V2)
+      || be32toh (jsb->s_blocksize) != block_size
+      || !first || first >= blocks || file_size < 0
+      || blocks > file_size / block_size)
+    {
+      JRNL_LOG_WARN ("Bad journal superblock.");
+      return JOURNAL_NEEDS_REPLAY;
+    }
+
+  if (type == JBD2_SUPERBLOCK_V2)
+    {
+      const uint32_t compat = be32toh (jsb->s_feature_compat);
+      const uint32_t incompat = be32toh (jsb->s_feature_incompat);
+      const uint32_t checksum_features = JBD2_FEATURE_INCOMPAT_CSUM_V2
+	| JBD2_FEATURE_INCOMPAT_CSUM_V3;
+      const uint32_t checksums = incompat & checksum_features;
+      const uint32_t readable_features = JBD2_FEATURE_INCOMPAT_REVOKE
+	| JBD2_FEATURE_INCOMPAT_64BIT | JBD2_FEATURE_INCOMPAT_ASYNC_COMMIT
+	| checksum_features;
+
+      if ((compat & ~JBD2_FEATURE_COMPAT_CHECKSUM)
+	  || jsb->s_feature_ro_compat || (incompat & ~readable_features)
+	  || checksums == checksum_features || (checksums && compat)
+	  || ((incompat & JBD2_FEATURE_INCOMPAT_ASYNC_COMMIT)
+	      && !(checksums || compat)))
+	{
+	  JRNL_LOG_WARN ("Unrecognized journal superblock features.");
+	  return JOURNAL_NEEDS_REPLAY;
+	}
+
+      if (checksums
+	  && (jsb->s_checksum_type != JBD2_CRC32C_CHKSUM
+	      || ext4_crc32c_zero (UINT32_MAX, jsb, sizeof *jsb,
+				   offsetof (journal_superblock_t, s_checksum),
+				   sizeof jsb->s_checksum) != be32toh (jsb->s_checksum)))
+	{
+	  JRNL_LOG_WARN ("Journal superblock checksum mismatch.");
+	  return JOURNAL_NEEDS_REPLAY;
+	}
+    }
+
+  if (jsb->s_start || jsb->s_errno)
+    return JOURNAL_NEEDS_REPLAY;
+
+  if (type == JBD2_SUPERBLOCK_V1
+      || (be32toh (jsb->s_feature_compat) & ~JBD2_KNOWN_COMPAT_FEATURES)
+      || (be32toh (jsb->s_feature_ro_compat) & ~JBD2_KNOWN_ROCOMPAT_FEATURES)
+      || (be32toh (jsb->s_feature_incompat) & ~JBD2_KNOWN_INCOMPAT_FEATURES))
+    return JOURNAL_UNSUPPORTED;
+
+  return JOURNAL_USABLE;
+}
+
 enum journal_state
 journal_check (struct node *journal_inode)
 {
@@ -3231,28 +3294,8 @@ journal_check (struct node *journal_inode)
 
   if (err)
     JRNL_LOG_WARN ("Cannot read the journal superblock: %s", strerror (err));
-  else if (be32toh (jsb->s_header[0]) != JBD2_MAGIC_NUMBER
-	   || (be32toh (jsb->s_header[1]) != JBD2_SUPERBLOCK_V1
-	       && be32toh (jsb->s_header[1]) != JBD2_SUPERBLOCK_V2))
-    JRNL_LOG_WARN ("Bad journal superblock.");
-  else if (jsb->s_start != 0)
-    /* Whatever its features, only e2fsck can replay it.  */
-    state = JOURNAL_NEEDS_REPLAY;
-  else if (jsb->s_errno != 0)
-    /* The journal was aborted (journal_abort_locked).  e2fsck must check
-       the whole filesystem first; it clears the error.  */
-    state = JOURNAL_NEEDS_REPLAY;
-  else if (be32toh (jsb->s_header[1]) == JBD2_SUPERBLOCK_V1)
-    /* No feature fields, and so no revoke records.  */
-    state = JOURNAL_UNSUPPORTED;
-  else if ((be32toh (jsb->s_feature_compat) & ~JBD2_KNOWN_COMPAT_FEATURES)
-	   || (be32toh (jsb->s_feature_ro_compat)
-	       & ~JBD2_KNOWN_ROCOMPAT_FEATURES)
-	   || (be32toh (jsb->s_feature_incompat)
-	       & ~JBD2_KNOWN_INCOMPAT_FEATURES))
-    state = JOURNAL_UNSUPPORTED;
   else
-    state = JOURNAL_USABLE;
+    state = journal_superblock_state (jsb, journal_inode->dn_stat.st_size);
 
   if (jsb)
     munmap (jsb, amount);

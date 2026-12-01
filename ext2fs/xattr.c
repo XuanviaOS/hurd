@@ -423,6 +423,147 @@ xattr_header_valid(struct ext2_xattr_header *header)
     && header->h_blocks == htole32 (1);
 }
 
+struct ext4_xattr_search
+{
+  const char *name;
+  char *buffer;
+  size_t capacity;
+  size_t length;
+  int found;
+};
+
+static error_t
+ext4_scan_xattrs (const char *base, size_t start, size_t size,
+		  struct ext4_xattr_search *search)
+{
+  size_t values_start = size;
+  for (size_t pos = start; pos + 4 <= values_start;)
+    {
+      if (!ext4_get_le32 (base + pos))
+	return 0;
+      if (values_start - pos < sizeof (struct ext2_xattr_entry))
+	return EIO;
+
+      struct ext2_xattr_entry *entry = (void *) (base + pos);
+      size_t next = pos + EXT2_XATTR_ENTRY_SIZE (entry->e_name_len);
+      size_t value_length = le32toh (entry->e_value_size);
+      size_t value_offset = le16toh (entry->e_value_offs);
+      if (next + 4 > values_start
+	  || memchr (entry->e_name, 0, entry->e_name_len))
+	return EIO;
+      if (entry->e_value_block || (entry->e_name_index != 1 && entry->e_name_index != 10))
+	return EOPNOTSUPP;
+      if (value_offset > size)
+	return EIO;
+      if (value_length)
+	{
+	  if (value_offset % 4 || value_offset < next + 4
+	      || value_length > size - value_offset
+	      || EXT2_XATTR_ALIGN (value_length) > size - value_offset)
+	    return EIO;
+	  if (value_offset < values_start)
+	    values_start = value_offset;
+	}
+
+      if (search->name)
+	{
+	  size_t length = search->capacity;
+	  error_t err = xattr_entry_get ((void *) base, entry, search->name,
+					search->buffer, &length, NULL);
+	  if (!err)
+	    {
+	      if (search->found)
+		return EIO;
+	      search->found = 1;
+	      search->length = length;
+	    }
+	  else if (err != ENODATA)
+	    return err;
+	}
+      else
+	{
+	  const char *prefix = entry->e_name_index == 1 ? "user." : "gnu.";
+	  size_t prefix_length = strlen (prefix);
+	  size_t length = prefix_length + entry->e_name_len + 1;
+	  if (search->buffer)
+	    {
+	      if (length > search->capacity - search->length)
+		return ERANGE;
+	      char *out = search->buffer + search->length;
+	      memcpy (out, prefix, prefix_length);
+	      memcpy (out + prefix_length, entry->e_name, entry->e_name_len);
+	      out[length - 1] = 0;
+	    }
+	  search->length += length;
+	}
+      pos = next;
+    }
+  return EIO;
+}
+
+error_t
+ext4_read_xattrs (const struct ext2_inode *inode, const char *name,
+		  char *buffer, size_t *length)
+{
+  struct ext4_xattr_search search = { name, buffer, buffer ? *length : 0, 0, 0 };
+  const char *raw = (const void *) inode;
+  error_t err = 0;
+  if (global_inode_size > EXT2_GOOD_OLD_INODE_SIZE)
+    {
+      const char *extra = raw + EXT2_GOOD_OLD_INODE_SIZE;
+      size_t offset = EXT2_GOOD_OLD_INODE_SIZE + ext4_get_le16 (extra);
+      if (offset > global_inode_size)
+	return EIO;
+      if (global_inode_size - offset >= 4 && ext4_get_le32 (raw + offset))
+	{
+	  if (ext4_get_le32 (raw + offset) != EXT2_XATTR_BLOCK_MAGIC)
+	    return EIO;
+	  offset += 4;
+	  err = ext4_scan_xattrs (raw + offset, 0, global_inode_size - offset, &search);
+	  if (err)
+	    return err;
+	}
+    }
+
+  block_t block = le32toh (inode->i_file_acl);
+  if (block)
+    {
+      if (block < group_desc_block_end || block >= le32toh (sblock->s_blocks_count))
+	return EIO;
+      void *data = NULL;
+      size_t bytes = 0;
+      err = store_read (store, (store_offset_t) block << log2_dev_blocks_per_fs_block,
+			block_size, &data, &bytes);
+      if (!err && bytes != block_size)
+	err = EIO;
+      if (!err)
+	{
+	  struct ext2_xattr_header *header = data;
+	  uint64_t disk_block = htole64 (block);
+	  uint32_t crc = ext4_crc32c (ext4_checksum_seed, &disk_block, sizeof disk_block);
+	  crc = ext4_crc32c_zero (crc, data, bytes,
+				 offsetof (struct ext2_xattr_header, h_checksum), 4);
+	  if (!xattr_header_valid (header) || !header->h_refcount
+	      || crc != le32toh (header->h_checksum))
+	    {
+	      ext2_warning ("ext4 extended attribute block %u checksum or header invalid", block);
+	      err = EIO;
+	    }
+	  else
+	    err = ext4_scan_xattrs (data, sizeof *header, bytes, &search);
+	}
+      if (bytes)
+	munmap (data, bytes);
+      if (err)
+	return err;
+    }
+
+  if (name && !search.found)
+    return ENODATA;
+  *length = search.length;
+  return 0;
+}
+
 
 /*
  * Given a node, free extended attributes block associated with
@@ -538,6 +679,12 @@ ext2_list_xattr (struct node *np, char *buffer, size_t *len)
   size_t size = *len;
 
   ei = dino_ref (np->cache_id);
+  if (ext4_metadata_csum)
+    {
+      err = ext4_read_xattrs (ei, NULL, buffer, len);
+      dino_deref (ei);
+      return err;
+    }
   blkno = ei->i_file_acl;
   dino_deref (ei);
 
@@ -614,6 +761,13 @@ ext2_get_xattr (struct node *np, const char *name, char *value, size_t *len)
     return ERANGE;
 
   ei = dino_ref (np->cache_id);
+
+  if (ext4_metadata_csum)
+    {
+      err = ext4_read_xattrs (ei, name, value, len);
+      dino_deref (ei);
+      return err;
+    }
 
   if (ei->i_file_acl == 0)
     {

@@ -27,6 +27,20 @@
 
 vm_address_t zeroblock;
 unsigned char *modified_global_blocks;
+unsigned int group_desc_stride = sizeof (struct ext2_group_desc);
+int ext4_metadata_csum;
+uint32_t ext4_checksum_seed;
+
+_Static_assert (sizeof (struct ext2_super_block) == 1024,
+		"superblock size");
+_Static_assert (offsetof (struct ext2_super_block, s_desc_size) == 0xfe,
+		"descriptor size offset");
+_Static_assert (offsetof (struct ext2_super_block, s_blocks_count_hi) == 0x150,
+		"high block count offset");
+_Static_assert (offsetof (struct ext2_super_block, s_checksum) == 0x3fc,
+		"superblock checksum offset");
+_Static_assert (sizeof (struct ext4_group_desc) == 64, "64bit descriptor size");
+_Static_assert (sizeof (struct ext2_group_desc) == 32, "descriptor size");
 
 static void
 allocate_mod_map (void)
@@ -44,7 +58,7 @@ allocate_mod_map (void)
        global blocks are actually modified so the pager can write only them. */
     {
       /* One bit per filesystem block.  */
-      mod_map_size = le32toh (sblock->s_blocks_count) >> 3;
+      mod_map_size = ((uint64_t) le32toh (sblock->s_blocks_count) + 7) >> 3;
       modified_global_blocks = mmap (0, mod_map_size, PROT_READ|PROT_WRITE,
 				     MAP_ANON, 0, 0);
       assert_backtrace (modified_global_blocks != MAP_FAILED);
@@ -57,16 +71,72 @@ unsigned int sblock_block = SBLOCK_BLOCK; /* in 1k blocks */
 
 static int ext2fs_clean;	/* fs clean before we started writing? */
 
+static void
+check_ext4_group_descriptors (uint32_t blocks)
+{
+  for (uint32_t first = 0; first < groups_count; first += desc_per_block)
+    {
+      void *buffer = NULL;
+      size_t amount = 0;
+      block_t block = group_desc_block + first / desc_per_block;
+      error_t err = store_read (store, (store_offset_t) block
+				<< log2_dev_blocks_per_fs_block,
+				block_size, &buffer, &amount);
+      if (err || amount != block_size)
+	ext2_panic ("cannot read ext4 group descriptors at block %u", block);
+
+      for (unsigned int slot = 0;
+	   slot < desc_per_block && first + slot < groups_count; slot++)
+	{
+	  uint32_t group = first + slot;
+	  uint32_t number = htole32 (group);
+	  const struct ext4_group_desc *desc = buffer + slot * group_desc_stride;
+	  uint32_t csum = ext4_crc32c (ext4_checksum_seed, &number, sizeof number);
+	  csum = ext4_crc32c_zero (csum, desc, group_desc_stride,
+				  offsetof (struct ext2_group_desc, bg_checksum), 2);
+	  if ((uint16_t) csum != le16toh (desc->low.bg_checksum))
+	    ext2_panic ("ext4 group descriptor %u checksum mismatch", group);
+	  if (group_desc_stride == sizeof *desc
+	      && (desc->bg_inode_table_hi || desc->bg_block_bitmap_hi
+		  || desc->bg_inode_bitmap_hi || desc->bg_free_blocks_count_hi
+		  || desc->bg_free_inodes_count_hi || desc->bg_used_dirs_count_hi
+		  || desc->bg_itable_unused_hi))
+	    ext2_panic ("ext4 group %u exceeds supported block or inode counts", group);
+
+	  block_t inode_table = le32toh (desc->low.bg_inode_table);
+	  block_t block_bitmap = le32toh (desc->low.bg_block_bitmap);
+	  block_t inode_bitmap = le32toh (desc->low.bg_inode_bitmap);
+	  if (inode_table < group_desc_block_end
+	      || (uint64_t) inode_table + itb_per_group > blocks
+	      || block_bitmap < group_desc_block_end || block_bitmap >= blocks
+	      || inode_bitmap < group_desc_block_end || inode_bitmap >= blocks
+	      || block_bitmap == inode_bitmap
+	      || (block_bitmap >= inode_table && block_bitmap - inode_table < itb_per_group)
+	      || (inode_bitmap >= inode_table && inode_bitmap - inode_table < itb_per_group))
+	    ext2_panic ("invalid ext4 group descriptor %u geometry", group);
+	}
+      munmap (buffer, amount);
+    }
+}
+
 void
 get_hypermetadata (void)
 {
   error_t err;
   size_t read = 0;
-  u_int32_t features;
+  uint32_t block_log, blocks, blocks_per_group, inodes_per_group;
+  unsigned int inode_size;
+  uint32_t compat, incompat, ro_compat;
+  uint32_t compat_supported = EXT2_FEATURE_COMPAT_SUPP;
+  uint32_t incompat_supported = EXT2_FEATURE_INCOMPAT_SUPP;
+  uint32_t ro_compat_supported = EXT2_FEATURE_RO_COMPAT_SUPP;
 
   if (sblock != NULL)
     munmap (sblock, SBLOCK_SIZE);
 
+  if (store->block_size > SBLOCK_SIZE)
+    ext2_panic ("device block size %zu is larger than the superblock",
+		store->block_size);
   err = store_read (store, SBLOCK_OFFS >> store->log2_block_size,
 		    SBLOCK_SIZE, (void **)&sblock, &read);
   if (err || read != SBLOCK_SIZE)
@@ -80,12 +150,56 @@ get_hypermetadata (void)
     ext2_panic ("bad magic number %#x (should be %#x)",
 		le16toh (sblock->s_magic), EXT2_SUPER_MAGIC);
 
-  log2_block_size = EXT2_MIN_BLOCK_LOG_SIZE + le32toh(sblock->s_log_block_size);
-  block_size = 1 << log2_block_size;
+  compat = le32toh (sblock->s_feature_compat);
+  incompat = le32toh (sblock->s_feature_incompat);
+  ro_compat = le32toh (sblock->s_feature_ro_compat);
+  ext4_metadata_csum = !!(ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM);
+  if (ext4_metadata_csum)
+    {
+      if (sblock->s_checksum_type != 1)
+	ext2_panic ("unsupported ext4 metadata checksum type %u",
+		    sblock->s_checksum_type);
+      if (ext4_crc32c (UINT32_MAX, sblock,
+		       offsetof (struct ext2_super_block, s_checksum))
+	  != le32toh (sblock->s_checksum))
+	ext2_panic ("ext4 superblock checksum mismatch");
+      if (sblock->s_creator_os != htole32 (EXT2_OS_LINUX)
+	  || !(incompat & EXT4_FEATURE_INCOMPAT_EXTENTS))
+	ext2_panic ("ext4 metadata checksums require Linux inode format and extents");
 
-  if (block_size > EXT2_MAX_BLOCK_SIZE)
-    ext2_panic ("block size %d is too big (max is %d bytes)",
-		block_size, EXT2_MAX_BLOCK_SIZE);
+      ext4_checksum_seed = (incompat & EXT4_FEATURE_INCOMPAT_CSUM_SEED)
+	? le32toh (sblock->s_checksum_seed)
+	: ext4_crc32c (UINT32_MAX, sblock->s_uuid, sizeof sblock->s_uuid);
+      compat_supported |= EXT4_FEATURE_COMPAT_ORPHAN_FILE;
+      incompat_supported |= EXT4_FEATURE_INCOMPAT_64BIT
+	| EXT4_FEATURE_INCOMPAT_FLEX_BG | EXT4_FEATURE_INCOMPAT_CSUM_SEED;
+      ro_compat_supported |= EXT4_FEATURE_RO_COMPAT_HUGE_FILE
+	| EXT4_FEATURE_RO_COMPAT_DIR_NLINK | EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE
+	| EXT4_FEATURE_RO_COMPAT_METADATA_CSUM | EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT;
+    }
+
+  if (compat & ~compat_supported || incompat & ~incompat_supported
+      || ro_compat & ~ro_compat_supported)
+    ext2_panic ("unsupported features (compat %#x, incompat %#x, ro-compat %#x)",
+		compat & ~compat_supported, incompat & ~incompat_supported,
+		ro_compat & ~ro_compat_supported);
+
+  group_desc_stride = sizeof (struct ext2_group_desc);
+  if (incompat & EXT4_FEATURE_INCOMPAT_64BIT)
+    {
+      group_desc_stride = le16toh (sblock->s_desc_size);
+      if (group_desc_stride != sizeof (struct ext4_group_desc))
+	ext2_panic ("unsupported ext4 64bit group descriptor size %u", group_desc_stride);
+      if (sblock->s_blocks_count_hi || sblock->s_r_blocks_count_hi
+	  || sblock->s_free_blocks_count_hi)
+	ext2_panic ("ext4 filesystem exceeds the supported 32-bit block range");
+    }
+
+  block_log = le32toh (sblock->s_log_block_size);
+  if (block_log > 2)
+    ext2_panic ("unsupported filesystem block-size exponent %u", block_log);
+  log2_block_size = EXT2_MIN_BLOCK_LOG_SIZE + block_log;
+  block_size = 1U << log2_block_size;
 
   if (log2_block_size < store->log2_block_size)
     ext2_panic ("block size %d isn't a power-of-two multiple of the device"
@@ -111,45 +225,70 @@ get_hypermetadata (void)
 		  (store->size & ((1 << log2_dev_blocks_per_fs_block) - 1)),
 		  store->block_size, block_size);
 
-  /* Set these handy variables.  */
-  inodes_per_block = block_size / EXT2_INODE_SIZE (sblock);
+  if (le32toh (sblock->s_log_frag_size) != block_log)
+    ext2_panic ("fragments or clusters distinct from filesystem blocks are unsupported");
+  frag_size = block_size;
+  frags_per_block = 1;
 
-  frag_size = EXT2_MIN_FRAG_SIZE << le32toh (sblock->s_log_frag_size);
-  if (frag_size == 0)
-    ext2_panic ("frag size is zero!");
-  frags_per_block = block_size / frag_size;
+  if (le32toh (sblock->s_rev_level) > EXT2_DYNAMIC_REV)
+    ext2_panic ("unsupported superblock revision %u", le32toh (sblock->s_rev_level));
 
-  if (le32toh (sblock->s_rev_level) > EXT2_GOOD_OLD_REV)
+  inode_size = EXT2_INODE_SIZE (sblock);
+  if (inode_size < EXT2_GOOD_OLD_INODE_SIZE || inode_size > block_size
+      || (inode_size & (inode_size - 1)))
+    ext2_panic ("unsupported inode size %u", inode_size);
+  inodes_per_block = block_size / inode_size;
+
+  if ((compat & EXT3_FEATURE_COMPAT_HAS_JOURNAL)
+      && (!le32toh (sblock->s_journal_inum) || le32toh (sblock->s_journal_dev)))
+    ext2_panic ("only internal journals are supported");
+  if ((incompat & EXT3_FEATURE_INCOMPAT_RECOVER)
+      && !(compat & EXT3_FEATURE_COMPAT_HAS_JOURNAL))
+    ext2_panic ("filesystem needs recovery but lacks a journal");
+
+  if (incompat & EXT4_FEATURE_INCOMPAT_EXTENTS)
     {
-      features = EXT2_HAS_INCOMPAT_FEATURE(sblock, EXT2_FEATURE_INCOMPAT_UNSUPPORTED);
-      if (features)
-	ext2_panic ("could not mount because of unsupported optional features "
-		    "(0x%x)",
-		    features);
-      features = EXT2_HAS_RO_COMPAT_FEATURE(sblock, EXT2_FEATURE_RO_COMPAT_UNSUPPORTED);
-      if (features)
-	{
-	  ext2_warning ("mounted readonly because of "
-			"unsupported optional features (0x%x)",
-			features);
-	  diskfs_readonly = 1;
-	}
-      uint16_t inode_size = le16toh (sblock->s_inode_size);
-      if (inode_size < EXT2_GOOD_OLD_INODE_SIZE || (inode_size & (inode_size - 1)) != 0)
-	ext2_panic ("inode size %d isn't supported", inode_size);
-      if (EXT2_HAS_COMPAT_FEATURE (sblock, EXT3_FEATURE_COMPAT_HAS_JOURNAL))
-	JRNL_LOG_DEBUG ("Ext3 journal feature detected. Journal will be initialized.");
+      if (incompat & EXT3_FEATURE_INCOMPAT_RECOVER
+	  || ro_compat & EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT
+	  || le16toh (sblock->s_state) != EXT2_VALID_FS
+	  || sblock->s_last_orphan)
+	ext2_panic ("extent filesystem needs recovery; check it offline with e2fsck");
+      if (!diskfs_hard_readonly)
+	ext2_warning ("mounted read-only because the filesystem uses extents");
+      diskfs_readonly = diskfs_hard_readonly = 1;
     }
 
-  groups_count =
-    ((le32toh (sblock->s_blocks_count) - le32toh (sblock->s_first_data_block) +
-      le32toh (sblock->s_blocks_per_group) - 1)
-     / le32toh (sblock->s_blocks_per_group));
+  blocks = le32toh (sblock->s_blocks_count);
+  blocks_per_group = le32toh (sblock->s_blocks_per_group);
+  inodes_per_group = le32toh (sblock->s_inodes_per_group);
+  uint32_t first_data_block = le32toh (sblock->s_first_data_block);
+  if (first_data_block != (block_size == EXT2_MIN_BLOCK_SIZE)
+      || blocks <= first_data_block
+      || !blocks_per_group || blocks_per_group > block_size * 8
+      || !inodes_per_group || inodes_per_group > block_size * 8
+      || inodes_per_group % inodes_per_block)
+    ext2_panic ("invalid block or inode group geometry");
 
-  itb_per_group = le32toh (sblock->s_inodes_per_group) / inodes_per_block;
-  desc_per_block = block_size / sizeof (struct ext2_group_desc);
+  groups_count = 1 + (blocks - first_data_block - 1) / blocks_per_group;
+  itb_per_group = inodes_per_group / inodes_per_block;
+  desc_per_block = block_size / group_desc_stride;
   addr_per_block = block_size / sizeof (block_t);
-  db_per_group = (groups_count + desc_per_block - 1) / desc_per_block;
+  db_per_group = 1 + (groups_count - 1) / desc_per_block;
+  if (groups_count > UINT32_MAX / group_desc_stride
+      || db_per_group + 1 >= DISK_CACHE_BLOCKS
+      || (uint64_t) group_desc_block + db_per_group > blocks
+      || le32toh (sblock->s_inodes_count) < EXT2_ROOT_INO
+      || le32toh (sblock->s_inodes_count) != (uint64_t) groups_count * inodes_per_group)
+    ext2_panic ("invalid group descriptor or inode count");
+
+  if ((compat & EXT4_FEATURE_COMPAT_ORPHAN_FILE)
+      && (le32toh (sblock->s_orphan_file_inum) <= EXT2_ROOT_INO
+	  || le32toh (sblock->s_orphan_file_inum) > le32toh (sblock->s_inodes_count)
+	  || sblock->s_orphan_file_inum == sblock->s_journal_inum))
+    ext2_panic ("invalid ext4 orphan-file inode number");
+
+  if (ext4_metadata_csum)
+    check_ext4_group_descriptors (blocks);
 
   ext2fs_clean = sblock->s_state & htole16 (EXT2_VALID_FS);
   if (! ext2fs_clean)
@@ -181,13 +320,9 @@ map_hypermetadata (void)
 
   /* Cache a convenient pointer to the block group descriptors for allocation.
      These are stored in the filesystem blocks following the superblock.  */
-  group_desc_image =
-    (struct ext2_group_desc *) bptr (group_desc_block);
+  group_desc_image = bptr (group_desc_block);
 
-  global_inode_size = le16toh (sblock->s_inode_size);
-
-  if (global_inode_size == 0)
-    global_inode_size = EXT2_GOOD_OLD_INODE_SIZE;
+  global_inode_size = EXT2_INODE_SIZE (sblock);
 }
 
 error_t
@@ -385,10 +520,10 @@ diskfs_readonly_changed (int readonly)
   if (!readonly && !(sblock->s_state & htole16 (EXT2_VALID_FS)))
     ext2_warning ("UNCLEANED FILESYSTEM NOW WRITABLE");
 
-  /* The log is empty: diskfs_hard_readonly keeps a filesystem whose
-     journal needs recovery from getting here.  */
+  /* diskfs_hard_readonly keeps an unsupported or unclean journal from
+     being started here.  */
   if (!readonly && !ext2_journal
-      && (sblock->s_feature_compat & EXT3_FEATURE_COMPAT_HAS_JOURNAL))
+      && EXT2_HAS_COMPAT_FEATURE (sblock, EXT3_FEATURE_COMPAT_HAS_JOURNAL))
     ext2_start_journal ();
 
   /* A filesystem mounted read-only, as the root is, gets here before

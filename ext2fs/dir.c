@@ -155,6 +155,9 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
   int idx, lastidx;
   int looped;
   enum lookup_type type;
+  int readonly_create = 0;
+  char verified_block[ext4_metadata_csum ? block_size : 1]
+    __attribute__ ((aligned (4)));
 
   if ((l_flags == REMOVE) || (l_flags == RENAME))
     assert_backtrace (npp);
@@ -164,6 +167,16 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
 
   spec_dotdot = l_flags & SPEC_DOTDOT;
   type = l_flags & ~SPEC_DOTDOT;
+  if (ext4_metadata_csum)
+    {
+      if (ds)
+	diskfs_null_dirstat (ds);
+      if (type != LOOKUP && type != CREATE)
+	return EROFS;
+      readonly_create = type == CREATE;
+      type = LOOKUP;
+      ds = NULL;
+    }
 
   namelen = strlen (name);
 
@@ -190,19 +203,22 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
     ds->stat = LOOKING;
 
   /* Map in the directory contents. */
-  memobj = diskfs_get_filemap (dp, prot);
+  if (!ext4_metadata_csum)
+    {
+      memobj = diskfs_get_filemap (dp, prot);
 
-  if (memobj == MACH_PORT_NULL)
-    return errno;
+      if (memobj == MACH_PORT_NULL)
+	return errno;
 
-  buf = 0;
-  /* We allow extra space in case we have to do an EXTEND. */
-  buflen = round_page (dp->dn_stat.st_size + DIRBLKSIZ);
-  err = vm_map (mach_task_self (),
-		&buf, buflen, 0, 1, memobj, 0, 0, prot, prot, 0);
-  mach_port_deallocate (mach_task_self (), memobj);
-  if (err)
-    return err;
+      buf = 0;
+      /* We allow extra space in case we have to do an EXTEND. */
+      buflen = round_page (dp->dn_stat.st_size + DIRBLKSIZ);
+      err = vm_map (mach_task_self (),
+		    &buf, buflen, 0, 1, memobj, 0, 0, prot, prot, 0);
+      mach_port_deallocate (mach_task_self (), memobj);
+      if (err)
+	return err;
+    }
 
   inum = 0;
 
@@ -220,7 +236,20 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
 
   while (!looped || idx < lastidx)
     {
-      err = dirscanblock (blockaddr, dp, idx, name, namelen, type, ds, &inum);
+      vm_address_t scan = blockaddr;
+      if (ext4_metadata_csum)
+	{
+	  mach_msg_type_number_t amount;
+	  err = diskfs_node_rdwr (dp, verified_block, (off_t) idx * DIRBLKSIZ,
+				 DIRBLKSIZ, 0, NULL, &amount);
+	  if (err || amount != DIRBLKSIZ)
+	    {
+	      err = EIO;
+	      goto out;
+	    }
+	  scan = (vm_address_t) verified_block;
+	}
+      err = dirscanblock (scan, dp, idx, name, namelen, type, ds, &inum);
       if (!err)
 	{
 	  diskfs_node_disknode (dp)->dir_idx = idx;
@@ -346,7 +375,8 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
       || !ds
       || ds->type == LOOKUP)
     {
-      munmap ((caddr_t) buf, buflen);
+      if (buf)
+	munmap ((caddr_t) buf, buflen);
       if (ds)
 	ds->type = LOOKUP;	/* set to be ignored by drop_dirstat */
     }
@@ -381,7 +411,7 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
 	*npp = np;
     }
 
-  return err ? : inum ? 0 : ENOENT;
+  return err ? : inum ? 0 : readonly_create ? EROFS : ENOENT;
 }
 
 /* Scan block at address BLKADDR (of node DP; block index IDX), for

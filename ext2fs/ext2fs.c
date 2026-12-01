@@ -88,7 +88,7 @@ struct journal *ext2_journal = NULL;
 
 unsigned long next_generation;
 
-struct ext2_group_desc *group_desc_image;
+char *group_desc_image;
 
 struct pokel global_pokel;
 
@@ -101,6 +101,10 @@ int ext2_debug_flag;
 int use_xattr_translator_records = 1;
 #define NO_XATTR_TRANSLATOR_RECORDS	-1
 
+enum { REPLAY_JOURNAL = 256 };
+static int replay_journal;
+static struct argp startup_argp;
+
 /* Ext2fs-specific options.  */
 static const struct argp_option
 options[] =
@@ -112,6 +116,8 @@ options[] =
   },
   {"no-xattr-translator-records", NO_XATTR_TRANSLATOR_RECORDS, 0, 0,
    "Do not store translator records in extended attributes (legacy)"},
+  {"replay-journal", REPLAY_JOURNAL, 0, 0,
+   "Replay a supported ext3 journal at startup (requires exclusive store access)"},
 #ifdef ALTERNATE_SBLOCK
   /* XXX This is not implemented.  */
   {"sblock", 'S', "BLOCKNO", 0,
@@ -130,6 +136,7 @@ parse_opt (int key, char *arg, struct argp_state *state)
   {
     int debug_flag;
     int use_xattr_translator_records;
+    int replay_journal;
 #ifdef ALTERNATE_SBLOCK
     unsigned int sb_block;
 #endif
@@ -142,6 +149,11 @@ parse_opt (int key, char *arg, struct argp_state *state)
       break;
     case NO_XATTR_TRANSLATOR_RECORDS:
       values->use_xattr_translator_records = 0;
+      break;
+    case REPLAY_JOURNAL:
+      if (state->root_argp != &startup_argp)
+	return EINVAL;
+      values->replay_journal = 1;
       break;
 #ifdef ALTERNATE_SBLOCK
     case 'S':
@@ -180,6 +192,8 @@ parse_opt (int key, char *arg, struct argp_state *state)
 	}
 
       use_xattr_translator_records = values->use_xattr_translator_records;
+      if (state->root_argp == &startup_argp)
+	replay_journal = values->replay_journal;
       break;
 
     default:
@@ -221,19 +235,13 @@ static const struct argp_child runtime_children[] =
 static struct argp runtime_argp = {options, parse_opt, 0, 0, runtime_children};
 
 /* Set while the journal's log holds transactions that were never
-   replayed.  ext2fs does not replay a journal, and writing would
-   overwrite the log, so the filesystem is kept hard read-only until a
+   replayed.  Writing would overwrite the log, so the filesystem is kept
+   hard read-only until a
    remount, after e2fsck has replayed it, finds the log empty.  */
-static int journal_needs_replay;
-/* diskfs_hard_readonly before journal_needs_replay was set, for a store
+static int journal_blocks_writes;
+/* diskfs_hard_readonly before journal_blocks_writes was set, for a store
    that is read-only on its own.  */
 static int journal_saved_hard_readonly;
-/* Set while the journal uses a feature this implementation does not
-   write, such as 64-bit tags or checksums.  Its log is empty, so the
-   filesystem is used without a journal, as ext2fs did before it had
-   one, rather than kept read-only: a root filesystem made that way must
-   still boot.  */
-static int journal_unsupported;
 
 /* Look at the journal's log, when the journal is not running: at mount,
    and on each remount, which re-reads the superblock while the
@@ -244,34 +252,43 @@ ext2_check_journal_log (void)
   struct node *jnode = NULL;
   enum journal_state state = JOURNAL_NEEDS_REPLAY;
 
-  if (!(sblock->s_feature_compat & EXT3_FEATURE_COMPAT_HAS_JOURNAL)
+  if (!EXT2_HAS_COMPAT_FEATURE (sblock, EXT3_FEATURE_COMPAT_HAS_JOURNAL)
       || ext2_journal)
     return;
 
-  if (!diskfs_cached_lookup (sblock->s_journal_inum, &jnode) && jnode)
+  if (!diskfs_cached_lookup (le32toh (sblock->s_journal_inum), &jnode) && jnode)
     state = journal_check (jnode);
   if (jnode)
     diskfs_nput (jnode);
 
-  if (state == JOURNAL_UNSUPPORTED && !journal_unsupported)
-    ext2_warning ("the journal uses features ext2fs does not write, "
-		  "such as 64-bit blocks or checksums; journaling disabled");
-  journal_unsupported = state == JOURNAL_UNSUPPORTED;
-
-  if (state == JOURNAL_NEEDS_REPLAY)
+  if (EXT2_HAS_INCOMPAT_FEATURE (sblock, EXT3_FEATURE_INCOMPAT_RECOVER))
+    state = JOURNAL_NEEDS_REPLAY;
+  if (EXT2_HAS_INCOMPAT_FEATURE (sblock, EXT4_FEATURE_INCOMPAT_EXTENTS))
     {
-      if (!journal_needs_replay)
+      if (state == JOURNAL_NEEDS_REPLAY)
+	ext2_panic ("extent filesystem has an unreadable or unclean journal; "
+		    "check it offline with e2fsck");
+      return;
+    }
+
+  if (state != JOURNAL_USABLE)
+    {
+      if (!journal_blocks_writes)
 	{
-	  ext2_warning ("the journal needs recovery: read-only until e2fsck "
-			"has replayed it and the filesystem is remounted");
+	  if (state == JOURNAL_NEEDS_REPLAY)
+	    ext2_warning ("the journal needs recovery: read-only until e2fsck "
+			  "has checked it and the filesystem is remounted");
+	  else
+	    ext2_warning ("mounted read-only because the journal uses "
+			  "an unsupported format");
 	  journal_saved_hard_readonly = diskfs_hard_readonly;
 	}
-      journal_needs_replay = 1;
+      journal_blocks_writes = 1;
       diskfs_hard_readonly = 1;
     }
-  else if (journal_needs_replay)
+  else if (journal_blocks_writes)
     {
-      journal_needs_replay = 0;
+      journal_blocks_writes = 0;
       diskfs_hard_readonly = journal_saved_hard_readonly;
     }
 }
@@ -281,21 +298,13 @@ ext2_start_journal (void)
 {
   struct node *jnode = NULL;
 
-  if (journal_unsupported)
-    return;
-
-  if (diskfs_cached_lookup (sblock->s_journal_inum, &jnode) || !jnode)
-    {
-      ext2_warning ("cannot find the journal inode; journaling disabled");
-      return;
-    }
+  if (diskfs_cached_lookup (le32toh (sblock->s_journal_inum), &jnode) || !jnode)
+    ext2_panic ("cannot find the journal inode");
 
   /* Pager threads read it without a lock (journal_store_read and
      journal_store_write): they must see the journal initialized.  */
   __atomic_store_n (&ext2_journal, journal_create (jnode), __ATOMIC_RELEASE);
   diskfs_nput (jnode);
-  if (!ext2_journal)
-    return;
 
   fprintf (stderr, "ext2fs: journaling enabled on %s\n", diskfs_disk_name);
   JRNL_LOG_DEBUG ("Global Journal Initialized at %p", ext2_journal);
@@ -322,6 +331,13 @@ main (int argc, char **argv)
     ext2_panic ("device block size (%zu) greater than page size (%lu)",
 		store->block_size, (unsigned long)vm_page_size);
 
+  if (replay_journal)
+    {
+      err = ext3_replay_journal (store);
+      if (err)
+	ext2_panic ("ext3 journal replay refused: %s", strerror (err));
+    }
+
   /* Map the entire disk. */
   create_disk_pager ();
 
@@ -329,37 +345,37 @@ main (int argc, char **argv)
 
   map_hypermetadata ();
 
-  /* Set diskfs_root_node to the root inode. */
+  if (EXT2_HAS_COMPAT_FEATURE (sblock, EXT3_FEATURE_COMPAT_HAS_JOURNAL))
+    {
+      int readonly = diskfs_readonly;
+      diskfs_readonly = 1;
+      ext2_check_journal_log ();
+      if (!readonly && journal_blocks_writes)
+	diskfs_readonly_changed (1);
+      else
+	diskfs_readonly = readonly;
+      if (!diskfs_readonly)
+	ext2_start_journal ();
+    }
+
+  /* Reading the root can dirty metadata, so initialize the journal first.  */
+  diskfs_transaction_t *txn = diskfs_journal_start_transaction ();
   err = diskfs_cached_lookup (EXT2_ROOT_INO, &diskfs_root_node);
   if (err)
     ext2_panic ("can't get root: %s", strerror (err));
   else if ((diskfs_root_node->dn_stat.st_mode & S_IFMT) == 0)
     ext2_panic ("no root node!");
+  if (ext4_metadata_csum)
+    {
+      char block[block_size];
+      mach_msg_type_number_t amount;
+      if (!S_ISDIR (diskfs_root_node->dn_stat.st_mode)
+	  || diskfs_node_rdwr (diskfs_root_node, block, 0, block_size, 0, NULL, &amount)
+	  || amount != block_size)
+	ext2_panic ("cannot read ext4 root directory");
+    }
   pthread_mutex_unlock (&diskfs_root_node->lock);
-
-  if (sblock->s_feature_compat & EXT3_FEATURE_COMPAT_HAS_JOURNAL)
-    {
-      JRNL_LOG_DEBUG ("\n[JOURNAL CHECK] >>> Inode 8 DETECTED! <<<");
-      JRNL_LOG_DEBUG ("[JOURNAL CHECK] s_journal_inum: %u",
-		      sblock->s_journal_inum);
-      JRNL_LOG_DEBUG ("[JOURNAL CHECK] s_journal_dev:  %u",
-		      sblock->s_journal_dev);
-      /* A read-only filesystem gets its journal when it becomes
-	 writable (diskfs_readonly_changed), from the journal superblock
-	 as e2fsck may have left it by then.  */
-      ext2_check_journal_log ();
-      if (journal_needs_replay && !diskfs_readonly)
-	{
-	  diskfs_readonly = 1;
-	  diskfs_readonly_changed (1);
-	}
-      else if (!diskfs_readonly)
-	ext2_start_journal ();
-    }
-  else
-    {
-      JRNL_LOG_DEBUG ("\n[JOURNAL CHECK] No Journal flag found.");
-    }
+  diskfs_journal_stop_transaction (txn);
 
   /* Recover unlinked but open inodes left from a previous shutdown.
      It won't run unless readonly flag is false. So not for the root
@@ -381,6 +397,9 @@ error_t
 diskfs_reload_global_state (void)
 {
   error_t err;
+
+  if (ext4_metadata_csum)
+    return EOPNOTSUPP;
 
   pokel_flush (&global_pokel);
   pager_flush (diskfs_disk_pager, 1);

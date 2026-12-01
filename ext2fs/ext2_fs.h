@@ -61,6 +61,7 @@
 #define EXT2_ACL_DATA_INO	 4	/* ACL inode */
 #define EXT2_BOOT_LOADER_INO	 5	/* Boot loader inode */
 #define EXT2_UNDEL_DIR_INO	 6	/* Undelete directory inode */
+#define EXT2_JOURNAL_INO	 8	/* Internal journal inode */
 
 /* First non-reserved inode for old ext2 filesystems */
 #define EXT2_GOOD_OLD_FIRST_INO	11
@@ -134,8 +135,28 @@ struct ext2_group_desc
 	__u16	bg_free_blocks_count;	/* Free blocks count */
 	__u16	bg_free_inodes_count;	/* Free inodes count */
 	__u16	bg_used_dirs_count;	/* Directories count */
-	__u16	bg_pad;
-	__u32	bg_reserved[3];
+	__u16	bg_flags;
+	__u32	bg_exclude_bitmap;
+	__u16	bg_block_bitmap_csum;
+	__u16	bg_inode_bitmap_csum;
+	__u16	bg_itable_unused;
+	__u16	bg_checksum;
+};
+
+struct ext4_group_desc
+{
+	struct ext2_group_desc low;
+	__u32 bg_block_bitmap_hi;
+	__u32 bg_inode_bitmap_hi;
+	__u32 bg_inode_table_hi;
+	__u16 bg_free_blocks_count_hi;
+	__u16 bg_free_inodes_count_hi;
+	__u16 bg_used_dirs_count_hi;
+	__u16 bg_itable_unused_hi;
+	__u32 bg_exclude_bitmap_hi;
+	__u16 bg_block_bitmap_csum_hi;
+	__u16 bg_inode_bitmap_csum_hi;
+	__u32 bg_reserved;
 };
 
 /*
@@ -177,6 +198,8 @@ struct ext2_group_desc
 #define EXT2_NOTAIL_FL			0x00008000	/* file tail should not be merged */
 #define EXT2_DIRSYNC_FL			0x00010000	/* dirsync behaviour (directories only) */
 #define EXT2_TOPDIR_FL			0x00020000	/* Top of directory hierarchies*/
+#define EXT4_HUGE_FILE_FL		0x00040000
+#define EXT4_EXTENTS_FL		0x00080000
 #define EXT2_RESERVED_FL		0x80000000 /* reserved for ext2 lib */
 
 #define EXT2_FL_USER_VISIBLE		0x00001FFF /* User visible flags */
@@ -256,12 +279,12 @@ struct ext2_inode {
 	__u32	i_faddr;	/* Fragment address */
 	union {
 		struct {
-			__u8	l_i_frag;	/* Fragment number */
-			__u8	l_i_fsize;	/* Fragment size */
-			__u16	i_pad1;
+			__u16	l_i_blocks_high;
+			__u16	l_i_file_acl_high;
 			__u16	l_i_uid_high;	/* these 2 fields    */
 			__u16	l_i_gid_high;	/* were reserved2[0] */
-			__u32	l_i_reserved2;
+			__u16	l_i_checksum_lo;
+			__u16	l_i_reserved;
 		} linux2;
 		struct {
 			__u8	h_i_frag;	/* Fragment number */
@@ -418,10 +441,22 @@ struct ext2_super_block {
 	__u32	s_hash_seed[4];		/* HTREE hash seed */
 	__u8	s_def_hash_version;	/* Default hash version to use */
 	__u8	s_reserved_char_pad;
-	__u16	s_reserved_word_pad;
+	__u16	s_desc_size;
 	__u32	s_default_mount_opts;
 	__u32	s_first_meta_bg; 	/* First metablock block group */
-	__u32	s_reserved[190];	/* Padding to the end of the block */
+	__u32	s_mkfs_time;
+	__u32	s_jnl_blocks[17];
+	__u32	s_blocks_count_hi;
+	__u32	s_r_blocks_count_hi;
+	__u32	s_free_blocks_count_hi;
+	__u8	s_unused_to_checksum_type[0x175 - 0x15c];
+	__u8	s_checksum_type;
+	__u8	s_unused_to_checksum_seed[0x270 - 0x176];
+	__u32	s_checksum_seed;
+	__u8	s_unused_to_orphan_file[0x280 - 0x274];
+	__u32	s_orphan_file_inum;
+	__u32	s_reserved[94];
+	__u32	s_checksum;
 };
 
 /*
@@ -479,11 +514,17 @@ struct ext2_super_block {
 #define EXT2_FEATURE_COMPAT_EXT_ATTR		0x0008
 #define EXT2_FEATURE_COMPAT_RESIZE_INO		0x0010
 #define EXT2_FEATURE_COMPAT_DIR_INDEX		0x0020
+#define EXT4_FEATURE_COMPAT_ORPHAN_FILE		0x1000
 #define EXT2_FEATURE_COMPAT_ANY			0xffffffff
 
 #define EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER	0x0001
 #define EXT2_FEATURE_RO_COMPAT_LARGE_FILE	0x0002
 #define EXT2_FEATURE_RO_COMPAT_BTREE_DIR	0x0004
+#define EXT4_FEATURE_RO_COMPAT_HUGE_FILE	0x0008
+#define EXT4_FEATURE_RO_COMPAT_DIR_NLINK		0x0020
+#define EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE	0x0040
+#define EXT4_FEATURE_RO_COMPAT_METADATA_CSUM	0x0400
+#define EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT	0x10000
 #define EXT2_FEATURE_RO_COMPAT_ANY		0xffffffff
 
 #define EXT2_FEATURE_INCOMPAT_COMPRESSION	0x0001
@@ -491,11 +532,19 @@ struct ext2_super_block {
 #define EXT3_FEATURE_INCOMPAT_RECOVER		0x0004
 #define EXT3_FEATURE_INCOMPAT_JOURNAL_DEV	0x0008
 #define EXT2_FEATURE_INCOMPAT_META_BG		0x0010
+#define EXT4_FEATURE_INCOMPAT_EXTENTS		0x0040
+#define EXT4_FEATURE_INCOMPAT_64BIT		0x0080
+#define EXT4_FEATURE_INCOMPAT_FLEX_BG		0x0200
+#define EXT4_FEATURE_INCOMPAT_CSUM_SEED		0x2000
 #define EXT2_FEATURE_INCOMPAT_ANY		0xffffffff
 
-#define EXT2_FEATURE_COMPAT_SUPP	EXT2_FEATURE_COMPAT_EXT_ATTR
+#define EXT2_FEATURE_COMPAT_SUPP (EXT3_FEATURE_COMPAT_HAS_JOURNAL | \
+				 EXT2_FEATURE_COMPAT_EXT_ATTR | \
+				 EXT2_FEATURE_COMPAT_RESIZE_INO | \
+				 EXT2_FEATURE_COMPAT_DIR_INDEX)
 #define EXT2_FEATURE_INCOMPAT_SUPP (EXT2_FEATURE_INCOMPAT_FILETYPE | \
-                                    EXT3_FEATURE_INCOMPAT_RECOVER)
+                                    EXT3_FEATURE_INCOMPAT_RECOVER | \
+                                    EXT4_FEATURE_INCOMPAT_EXTENTS)
 #define EXT2_FEATURE_RO_COMPAT_SUPP	(EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER| \
 					 EXT2_FEATURE_RO_COMPAT_LARGE_FILE| \
 					 EXT2_FEATURE_RO_COMPAT_BTREE_DIR)
@@ -587,7 +636,7 @@ struct ext2_inode_info {
 	__u32	i_file_acl;
 	__u32	i_dir_acl;
 	__u32	i_dtime;
-	__u32	not_used_1;	/* FIX: not used/ 2.2 placeholder */
+	__u32	i_checksum_seed;
 	__u32	i_block_group;
 	__u32	i_next_alloc_block;
 	__u32	i_next_alloc_goal;

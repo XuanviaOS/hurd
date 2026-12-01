@@ -34,7 +34,8 @@ struct ext2_xattr_header
   __u32 h_refcount;	/* reference count */
   __u32 h_blocks;	/* number of disk blocks used */
   __u32 h_hash;	/* hash value of all attributes */
-  __u32 h_reserved[4];	/* zero right now */
+  __u32 h_checksum;
+  __u32 h_reserved[3];
 };
 
 /* xattr entry in xattr block. */

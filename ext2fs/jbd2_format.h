@@ -46,6 +46,7 @@
 #define JBD2_FEATURE_INCOMPAT_CSUM_V2	  0x00000008
 #define JBD2_FEATURE_INCOMPAT_CSUM_V3	  0x00000010
 #define JBD2_FEATURE_INCOMPAT_FAST_COMMIT 0x00000020
+#define JBD2_CRC32C_CHKSUM 4
 
 /* The features a journal may have for this implementation to write it.  */
 #define JBD2_KNOWN_COMPAT_FEATURES	0
@@ -77,14 +78,18 @@ typedef struct JBD2_PACKED journal_superblock_s
   uint32_t s_dynsuper;		/* Blocknr of dynamic superblock copy */
   uint32_t s_max_transaction;	/* Limit of handle size */
   uint32_t s_max_trans_data;	/* Limit of data blocks per trans */
-  uint32_t s_checksum_type;	/* checksum type */
-  uint8_t s_padding2[42 * 4];
+  uint8_t s_checksum_type;	/* checksum type */
+  uint8_t s_padding2[3];
+  uint32_t s_num_fc_blks;	/* Fast commit blocks */
+  uint32_t s_padding[41];
   uint32_t s_checksum;		/* crc32c(superblock) */
   uint8_t s_users[16 * 48];	/* ids of all filesystems sharing log */
 } journal_superblock_t;
 
 _Static_assert (sizeof (journal_superblock_t) == 1024,
 		"JBD2 Superblock size mismatch! Check padding.");
+_Static_assert (__builtin_offsetof (journal_superblock_t, s_checksum) == 0xfc,
+		"JBD2 superblock checksum offset mismatch");
 
 /**
  * The Standard Header
