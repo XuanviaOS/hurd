@@ -733,12 +733,12 @@ journal_free_buffer (journal_t *journal, journal_buffer_t *jb)
 }
 
 static void
-flush_to_disk (void)
+flush_to_disk (const char *phase)
 {
   error_t err = store_sync (store);
-  /* Warn on real I/O errors */
-  if (err && err != EOPNOTSUPP && err != D_INVALID_OPERATION)
-    ext2_warning ("device flush failed: %s", strerror (err));
+  if (err)
+    ext2_panic ("journal flush failed (%s): %s; check it offline with e2fsck",
+		phase, strerror (err));
 }
 
 static void
@@ -1500,7 +1500,7 @@ journal_write_tail_locked (journal_t *journal)
   journal->j_tail_writing = 1;
 
   JOURNAL_UNLOCK (journal);
-  flush_to_disk ();
+  flush_to_disk ("checkpoint home writes");
   JOURNAL_LOCK (journal);
 
   oldest = journal_get_oldest_transaction_locked (journal);
@@ -1513,7 +1513,7 @@ journal_write_tail_locked (journal_t *journal)
   if (!err)
     {
       JOURNAL_UNLOCK (journal);
-      flush_to_disk ();
+      flush_to_disk ("checkpoint tail");
       JOURNAL_LOCK (journal);
       while (retired)
 	{
@@ -3036,7 +3036,7 @@ journal_commit_running_transaction_locked (journal_t *journal)
     goto abort_commit;
 
   /* Ensure Data is on disk */
-  flush_to_disk ();
+  flush_to_disk ("transaction payload");
 
   commit_loc = journal_next_log_block_safe (journal);
   err = journal_write_commit_record (journal, txn, commit_loc);
@@ -3064,7 +3064,7 @@ journal_commit_running_transaction_locked (journal_t *journal)
   JOURNAL_UNLOCK (journal);
 
   /* Ensure Commit is persistent */
-  flush_to_disk ();
+  flush_to_disk ("transaction commit");
 
   /* The WAL barrier is crossed! Tell the Pager it can write safely!
      The write-hazard path reads the state under the lock.  */
@@ -3351,7 +3351,7 @@ journal_create (struct node *journal_inode)
 		 | JBD2_FEATURE_INCOMPAT_REVOKE);
       if (journal_write_block (j, 0, jsb))
 	ext2_panic ("[JOURNAL] Cannot write the journal superblock!");
-      flush_to_disk ();
+      flush_to_disk ("journal feature update");
     }
   j->j_last_committed_tid = j->j_transaction_sequence - 1;
   j->j_released_tid = j->j_last_committed_tid;
@@ -3427,6 +3427,9 @@ journal_quiesce_checkpoints (journal_t *journal)
   while (journal->j_committing_transaction != NULL && err == 0)
     err = pthread_cond_clockwait (&journal->j_commit_done,
 				  &journal->j_state_lock, CLOCK_MONOTONIC, &ts);
+  while (journal->j_tail_writing && err == 0)
+    err = pthread_cond_clockwait (&journal->j_tail_written,
+				  &journal->j_state_lock, CLOCK_MONOTONIC, &ts);
   if (err)
     {
       /* A handle is still open on the committing transaction, as an RPC
@@ -3435,6 +3438,12 @@ journal_quiesce_checkpoints (journal_t *journal)
 	 next mount.  */
       JRNL_LOG_WARN
 	("Quiesce timed out! Transaction deadlocked. Leaving journal dirty.");
+      JOURNAL_UNLOCK (journal);
+      return 0;
+    }
+
+  if (journal->j_errno)
+    {
       JOURNAL_UNLOCK (journal);
       return 0;
     }
@@ -3451,6 +3460,8 @@ journal_quiesce_checkpoints (journal_t *journal)
       JOURNAL_UNLOCK (journal);
       return 0;
     }
+
+  flush_to_disk ("final checkpoint home writes");
 
   /* Now safe to clear the list and write s_start = 0 to the JBD2 superblock */
   err = journal_clear_checkpoint_list_locked (journal);
@@ -4279,7 +4290,8 @@ diskfs_journal_shutdown (void)
   sync_global (1);
 
   /* Checkpoint all remaining transactions and mark the journal clean.  */
-  int empty = journal_quiesce_checkpoints (journal);
+  if (!journal_quiesce_checkpoints (journal))
+    ext2_panic ("journal did not shut down cleanly; check it offline with e2fsck");
 
   /* Under the lock: a pager write that holds it and still finds the
      journal current can finish with it (journal_store_write).  */
@@ -4287,18 +4299,7 @@ diskfs_journal_shutdown (void)
   __atomic_store_n (&ext2_journal, NULL, __ATOMIC_RELEASE);
   JOURNAL_UNLOCK (journal);
 
-  /* Final hardware flush.  It also puts the empty journal superblock on
-     disk before the needs_recovery flag is cleared.  */
-  flush_to_disk ();
-
-  /* Left set when the log is not empty, so that e2fsck replays it.
-     The journal is then kept too, as its transactions are; kjournald
-     ends either way.  */
-  if (empty)
-    {
-      ext2_clear_needs_recovery ();
-      journal_free_resources (journal);
-    }
-  else
-    journal_stop_kjournald (journal);
+  flush_to_disk ("empty journal superblock");
+  ext2_clear_needs_recovery ();
+  journal_free_resources (journal);
 }

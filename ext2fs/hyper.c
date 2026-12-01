@@ -452,17 +452,12 @@ write_needs_recovery_flag (int set)
   if (disk_sblock)
     munmap (disk_sblock, SBLOCK_SIZE);
   if (!err)
-    {
-      err = store_sync (store);
-      if (err == EOPNOTSUPP || err == D_INVALID_OPERATION)
-	err = 0;
-    }
+    err = store_sync (store);
   return err;
 }
 
 /* Set the needs_recovery flag on disk, outside the journal, and flush.
-   e2fsck replays the log only when the flag is set, and ext2fs does not
-   replay it itself, so the flag must be on disk before the journal
+   The flag must be on disk before the journal
    commits anything, and must not wait for the journal to write the
    superblock home.  Called when the journal starts on a writable
    filesystem, or when such a filesystem becomes writable, before any
@@ -478,9 +473,7 @@ ext2_set_needs_recovery (void)
 
   err = write_needs_recovery_flag (1);
   if (err)
-    ext2_warning ("cannot set the needs_recovery flag on disk: %s; "
-		  "after a crash, run e2fsck to replay the journal",
-		  strerror (err));
+    ext2_panic ("cannot persist the needs_recovery flag: %s", strerror (err));
 }
 
 /* Clear the needs_recovery flag on disk.  Called once the journal is
@@ -497,8 +490,8 @@ ext2_clear_needs_recovery (void)
 
   err = write_needs_recovery_flag (0);
   if (err)
-    ext2_warning ("cannot clear the needs_recovery flag on disk: %s",
-		  strerror (err));
+    ext2_panic ("cannot persist clearing the needs_recovery flag: %s",
+		strerror (err));
 }
 
 void

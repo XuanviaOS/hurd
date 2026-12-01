@@ -279,13 +279,22 @@ ext2_check_journal_log (void)
       return;
     }
 
-  if (state != JOURNAL_USABLE)
+  error_t sync_error = 0;
+  int media_readonly = journal_blocks_writes ? journal_saved_hard_readonly
+    : diskfs_hard_readonly;
+  if (state == JOURNAL_USABLE && !media_readonly)
+    sync_error = store_sync (store);
+
+  if (state != JOURNAL_USABLE || sync_error)
     {
       if (!journal_blocks_writes)
 	{
 	  if (state == JOURNAL_NEEDS_REPLAY)
 	    ext2_warning ("the journal needs recovery: read-only until e2fsck "
 			  "has checked it and the filesystem is remounted");
+	  else if (sync_error)
+	    ext2_warning ("mounted read-only because the store cannot flush "
+			  "the journal: %s", strerror (sync_error));
 	  else
 	    ext2_warning ("mounted read-only because the journal uses "
 			  "an unsupported format");
@@ -309,6 +318,8 @@ ext2_start_journal (void)
   if (diskfs_cached_lookup (le32toh (sblock->s_journal_inum), &jnode) || !jnode)
     ext2_panic ("cannot find the journal inode");
 
+  ext2_set_needs_recovery ();
+
   /* Pager threads read it without a lock (journal_store_read and
      journal_store_write): they must see the journal initialized.  */
   __atomic_store_n (&ext2_journal, journal_create (jnode), __ATOMIC_RELEASE);
@@ -316,8 +327,6 @@ ext2_start_journal (void)
 
   fprintf (stderr, "ext2fs: journaling enabled on %s\n", diskfs_disk_name);
   JRNL_LOG_DEBUG ("Global Journal Initialized at %p", ext2_journal);
-  /* Before anything is journaled.  */
-  ext2_set_needs_recovery ();
 }
 
 struct argp *diskfs_runtime_argp = (struct argp *)&runtime_argp;
