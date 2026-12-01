@@ -952,13 +952,12 @@ rootdir_gc_cpuinfo (void *hook, char **contents, ssize_t *contents_len)
 #elif defined (__aarch64__)
   return cpuinfo_aarch64 (hook, contents, contents_len);
 #else
-  struct host_basic_info info;
-  mach_msg_type_number_t count = HOST_BASIC_INFO_COUNT;
-  error_t err = host_info (ps_get_host (), HOST_BASIC_INFO,
-			   (host_info_t) &info, &count);
+  host_info_data_t slots;
+  mach_msg_type_number_t count = HOST_INFO_MAX;
+  error_t err = host_info (ps_get_host (), HOST_PROCESSOR_SLOTS, slots, &count);
   if (err)
     return err;
-  if (count != HOST_BASIC_INFO_COUNT)
+  if (!count || count > HOST_INFO_MAX)
     return EIO;
 
   struct utsname uts;
@@ -969,9 +968,9 @@ rootdir_gc_cpuinfo (void *hook, char **contents, ssize_t *contents_len)
   if (stream == NULL)
     return errno;
 
-  for (int cpu = 0; cpu < info.avail_cpus; cpu++)
+  for (mach_msg_type_number_t index = 0; index < count; index++)
     fprintf (stream, "processor\t: %d\narchitecture\t: %s\n\n",
-	     cpu, uts.machine);
+	     slots[index], uts.machine);
   return fclose (stream) == EOF ? errno : 0;
 #endif
 }
