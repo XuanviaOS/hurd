@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -31,6 +32,47 @@ check_tls (void *result)
       *(int *) result = tls_value;
     }
   return NULL;
+}
+
+static int
+check_devices (void)
+{
+  static const char path[] = "/libexec/boot-devices";
+  if (access (path, X_OK) != 0)
+    {
+      if (errno == ENOENT)
+        return 0;
+      perror (path);
+      return 1;
+    }
+
+  pid_t child = fork ();
+  if (child == 0)
+    {
+      execl (path, path, (char *) NULL);
+      perror (path);
+      _exit (1);
+    }
+  if (child < 0)
+    {
+      perror ("forking the device probe");
+      return 1;
+    }
+
+  int status;
+  if (waitpid (child, &status, 0) != child)
+    {
+      perror ("waiting for the device probe");
+      return 1;
+    }
+  if (!WIFEXITED (status) || WEXITSTATUS (status) != 0)
+    {
+      fprintf (stderr, "Device probe failed (wait status %#x)\n", status);
+      return 1;
+    }
+  puts ("Hurd device probe exited successfully");
+  fflush (stdout);
+  return 0;
 }
 
 static int
@@ -135,10 +177,11 @@ check_filesystem (int *filesystem_only)
                        extra_check);
   int check_metadata = fields == 4 && strcmp (extra_check, "checksummed") == 0;
   int check_replay = fields == 4 && strcmp (extra_check, "journal-replay") == 0;
+  int check_mixed = fields == 4 && strcmp (extra_check, "mixed-mapping") == 0;
   if (fclose (config) || (fields != 3 && fields != 4)
       || (strcmp (mode, "readonly") && strcmp (mode, "writable"))
       || (strcmp (checks, "filesystem") && strcmp (checks, "full"))
-      || (fields == 4 && !check_metadata && !check_replay))
+      || (fields == 4 && !check_metadata && !check_replay && !check_mixed))
     {
       fputs ("invalid /etc/boot-core-filesystem\n", stderr);
       return 1;
@@ -173,8 +216,38 @@ check_filesystem (int *filesystem_only)
           return 1;
         }
     }
+  if (check_mixed)
+    {
+      enum { first_triple = 12 + 1024 + 1024 * 1024 };
+      static const int blocks[] = { 11, 12, 13, 1035, 1036, first_triple - 1,
+                                    first_triple };
+      static const char zeros[sizeof (fixture) - 1];
+      for (size_t index = 0; index < sizeof (blocks) / sizeof (blocks[0]); index++)
+        {
+          int block = blocks[index];
+          const char *expected = block == 12 || block == 1036 || block == first_triple
+            ? fixture : zeros;
+          if (pread (fd, data, sizeof (zeros), (off_t) block * 4096) != sizeof (zeros)
+              || memcmp (data, expected, sizeof (zeros)))
+            {
+              fprintf (stderr, "unexpected indirect fixture data in block %d\n", block);
+              return 1;
+            }
+        }
+    }
   if (close (fd))
     return 1;
+  if (check_mixed)
+    {
+      fd = open ("/etc/boot-core-extent", O_RDONLY);
+      if (fd < 0 || read (fd, data, sizeof (data)) != sizeof (fixture) - 1
+          || memcmp (data, fixture, sizeof (fixture) - 1) || close (fd))
+        {
+          fputs ("unexpected mixed extent fixture data\n", stderr);
+          return 1;
+        }
+      puts ("Hurd ext4 mixed mapping passed");
+    }
 
   int readonly = strcmp (mode, "readonly") == 0;
   file_t root = file_name_lookup ("/", O_NOLINK, 0);
@@ -240,13 +313,20 @@ check_filesystem (int *filesystem_only)
 }
 
 int
-main (void)
+main (int argc, char **argv)
 {
   struct utsname system;
   struct sigaction action = { .sa_handler = record_signal };
   pthread_t thread;
   int status, filesystem_only, thread_value = 0;
   pid_t child;
+
+  if (argc == 3 && strcmp (argv[1], "--exec-child") == 0)
+    {
+      const char *value = getenv ("HURD_BOOT_EXEC");
+      return getpid () > 1 && strcmp (argv[2], "argument") == 0
+        && value && strcmp (value, "environment") == 0 && tls_value == 18 ? 29 : 1;
+    }
 
   if (!MACH_PORT_VALID (getauth ()) || uname (&system) != 0
       || getpid () != 1 || getuid () != 0)
@@ -267,6 +347,8 @@ main (void)
   if (check_filesystem (&filesystem_only))
     return 3;
   fflush (stdout);
+  if (check_devices ())
+    return 7;
   if (filesystem_only)
     {
       for (;;)
@@ -291,10 +373,28 @@ main (void)
   puts ("Hurd fork and waitpid passed");
   fflush (stdout);
 
+  child = fork ();
+  if (child == 0)
+    {
+      if (setenv ("HURD_BOOT_EXEC", "environment", 1) == 0)
+        execl ("/libexec/runsystem", "runsystem", "--exec-child", "argument",
+               (char *) NULL);
+      perror ("exec child");
+      _exit (1);
+    }
+  if (child < 0 || waitpid (child, &status, 0) != child
+      || !WIFEXITED (status) || WEXITSTATUS (status) != 29)
+    {
+      fputs ("exec child did not exit successfully\n", stderr);
+      return 5;
+    }
+  puts ("Hurd exec passed");
+  fflush (stdout);
+
   sigemptyset (&action.sa_mask);
   if (sigaction (SIGUSR1, &action, NULL) != 0 || raise (SIGUSR1) != 0
       || signal_seen != SIGUSR1)
-    return 5;
+    return 6;
   puts ("Hurd signal handling passed");
   fflush (stdout);
   for (;;)

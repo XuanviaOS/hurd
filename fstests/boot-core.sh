@@ -4,9 +4,10 @@ export LC_ALL=C
 
 if [[ $# != 6 && $# != 7 ]]; then
   printf 'Usage: bash %s ARCH KERNEL HURD-STAGE SYSROOT PROBE OUTPUT-DIR [PROFILE]\n' "$0" >&2
-  printf '%s\n' 'Profiles: ext2 ext3 ext3-dirty ext3-replay ext3-unsupported-journal' \
+  printf '%s\n' 'Profiles: ext2 ext2-large-device ext3 ext3-dirty ext3-replay' \
+    '          ext3-unsupported-journal' \
     '          ext3-replay-invalid' \
-    '          ext4 ext4-default' \
+    '          ext4 ext4-default ext4-mixed' \
     '          ext4-dirty ext4-unsupported-feature ext4-bad-super-checksum' \
     '          ext4-bad-group-checksum' >&2
   exit 2
@@ -20,6 +21,10 @@ output=$6
 profile=${7:-ext2}
 checks=${HURD_BOOT_CHECKS:-full}
 root_device=${HURD_BOOT_ROOT:-initrd}
+device_probe=${HURD_BOOT_DEVICE_PROBE:-}
+cpus=${HURD_BOOT_CPUS:-1}
+strict_smp=${HURD_BOOT_STRICT_SMP:-0}
+all_slots=${HURD_BOOT_REQUIRE_ALL_SLOTS:-0}
 case "$checks" in
   full|filesystem) ;;
   *) printf 'Unsupported boot test checks: %s\n' "$checks" >&2; exit 2 ;;
@@ -28,6 +33,32 @@ case "$root_device" in
   initrd|virtio) ;;
   *) printf 'Unsupported root device: %s\n' "$root_device" >&2; exit 2 ;;
 esac
+case "$cpus" in
+  1|2|4) ;;
+  *) printf 'HURD_BOOT_CPUS must be 1, 2 or 4\n' >&2; exit 2 ;;
+esac
+if [[ $cpus != 1 && -z $device_probe ]]; then
+  printf 'HURD_BOOT_CPUS > 1 requires HURD_BOOT_DEVICE_PROBE to check online CPUs\n' >&2
+  exit 2
+fi
+case "$strict_smp" in
+  0|1) ;;
+  *) printf 'HURD_BOOT_STRICT_SMP must be 0 or 1\n' >&2; exit 2 ;;
+esac
+case "$all_slots" in
+  0|1) ;;
+  *) printf 'HURD_BOOT_REQUIRE_ALL_SLOTS must be 0 or 1\n' >&2; exit 2 ;;
+esac
+if [[ $all_slots == 1 && ( $strict_smp == 1 || -z $device_probe ) ]]; then
+  printf 'HURD_BOOT_REQUIRE_ALL_SLOTS requires a device probe and cannot be combined with strict SMP\n' >&2
+  exit 2
+fi
+if [[ $strict_smp == 1 ]]; then
+  case "$arch:$cpus" in
+    aarch64:[24]|riscv64:[24]|loongarch64:[24]|mips64el:[24]) ;;
+    *) printf 'HURD_BOOT_STRICT_SMP requires a supported architecture with 2 or 4 vCPUs\n' >&2; exit 2 ;;
+  esac
+fi
 filesystem=${profile%%-*}
 root_mode=writable
 reject=
@@ -35,6 +66,11 @@ memory=1G
 features=none,ext_attr,resize_inode,dir_index,sparse_super,large_file
 case "$profile" in
   ext2) ;;
+  ext2-large-device)
+    if [[ $root_device != virtio ]]; then
+      printf '%s requires HURD_BOOT_ROOT=virtio\n' "$profile" >&2
+      exit 2
+    fi ;;
   ext3|ext3-replay|ext3-replay-invalid) features+=,has_journal ;;
   ext3-dirty|ext3-unsupported-journal)
     root_mode=readonly
@@ -43,6 +79,9 @@ case "$profile" in
     root_mode=readonly
     features+=,has_journal,extent ;;
   ext4-unsupported-feature) features=extent,64bit,metadata_csum,inline_data ;;
+  ext4-mixed)
+    root_mode=readonly
+    features=^extent,^64bit,metadata_csum ;;
   ext4-default|ext4-dirty|ext4-bad-super-checksum|ext4-bad-group-checksum)
     root_mode=readonly
     features= ;;
@@ -55,7 +94,18 @@ case "$profile" in
   ext4-bad-super-checksum) reject='ext4 superblock checksum mismatch' ;;
   ext4-bad-group-checksum) reject='ext4 group descriptor 0 checksum mismatch' ;;
 esac
+if [[ -n $device_probe ]]; then
+  if [[ $root_device != initrd || -n $reject ]]; then
+    printf 'HURD_BOOT_DEVICE_PROBE requires an initrd and a bootable profile\n' >&2
+    exit 2
+  fi
+  device_probe=$(realpath -e -- "$device_probe")
+fi
 
+kernel_args=-v
+if [[ $all_slots == 1 ]]; then
+  kernel_args+=' mach-smp=default'
+fi
 case "$arch" in
   aarch64) machine=(-machine virt,gic-version=2 -cpu cortex-a53 -nographic) ;;
   riscv64) machine=(-machine virt -nographic) ;;
@@ -63,6 +113,9 @@ case "$arch" in
   mips64el)
     machine=(-machine malta -cpu MIPS64R2-generic -display none
              -serial null -serial null -serial stdio)
+    if [[ $cpus != 1 ]]; then
+      kernel_args+=" mach-cpus=$cpus"
+    fi
     memory=256M ;;
   *) printf 'Unsupported architecture: %s\n' "$arch" >&2; exit 2 ;;
 esac
@@ -81,6 +134,14 @@ for server in auth exec proc startup term; do
 done
 install "$hurd_stage/libexec/console-run" "$root/libexec/"
 install "$probe" "$root/libexec/runsystem"
+if [[ -n $device_probe ]]; then
+  install "$device_probe" "$root/libexec/boot-devices"
+fi
+if [[ $strict_smp == 1 ]]; then
+  touch "$root/etc/boot-devices-strict-smp"
+elif [[ $all_slots == 1 ]]; then
+  touch "$root/etc/boot-devices-require-all-slots"
+fi
 touch "$root/servers/"{startup,exec}
 
 shopt -s nullglob
@@ -110,6 +171,9 @@ fi
 if [[ $profile == ext3-replay ]]; then
   printf ' journal-replay' >> "$root/etc/boot-core-filesystem"
 fi
+if [[ $profile == ext4-mixed ]]; then
+  printf ' mixed-mapping' >> "$root/etc/boot-core-filesystem"
+fi
 printf '\n' >> "$root/etc/boot-core-filesystem"
 if [[ $root_mode == readonly ]]; then
   touch "$root/dev/console"
@@ -119,6 +183,12 @@ for block in 0 2 4 6 8 10; do
   printf 'extent fixture\n' | dd of="$root/etc/boot-core-sparse" bs=4096 \
     seek="$block" conv=notrunc status=none
 done
+if [[ $profile == ext4-mixed ]]; then
+  for block in 12 1036; do
+    printf 'extent fixture\n' | dd of="$root/etc/boot-core-sparse" bs=4096 \
+      seek="$block" conv=notrunc status=none
+  done
+fi
 
 root_mb=$(du -sm "$root" | cut -f1)
 image=root.$filesystem
@@ -126,7 +196,7 @@ truncate -s "$((root_mb + 12))M" "$modules/$image"
 creator=hurd
 inode_size=128
 case "$profile" in
-  ext4-unsupported-feature|ext4-default|ext4-dirty|ext4-bad-super-checksum|ext4-bad-group-checksum)
+  ext4-unsupported-feature|ext4-default|ext4-mixed|ext4-dirty|ext4-bad-super-checksum|ext4-bad-group-checksum)
     creator=linux
     inode_size=256 ;;
 esac
@@ -134,6 +204,28 @@ feature_options=()
 if [[ -n $features ]]; then feature_options=(-O "$features"); fi
 mke2fs -q -F -t "$filesystem" -o "$creator" -I "$inode_size" -b 4096 "${feature_options[@]}" \
     -d "$root" "$modules/$image"
+if [[ $profile == ext4-mixed ]]; then
+  triple=$((12 + 1024 + 1024 * 1024))
+  physical=$(debugfs -w -R "bmap -a /etc/boot-core-sparse $triple" \
+    "$modules/$image" 2> "$workdir/triple-indirect.log")
+  [[ $physical =~ ^[1-9][0-9]*$ ]]
+  printf 'extent fixture\n' | dd of="$modules/$image" bs=4096 \
+    seek="$physical" conv=notrunc status=none
+  debugfs -w -R "set_inode_field /etc/boot-core-sparse size $((triple * 4096 + 15))" \
+    "$modules/$image" >> "$workdir/triple-indirect.log" 2>&1
+  tune2fs -O extent "$modules/$image" > "$workdir/tune2fs.log" 2>&1
+  printf 'extent fixture\n' > "$workdir/extent-fixture"
+  (
+    cd "$workdir"
+    debugfs -w -R 'write extent-fixture /etc/boot-core-extent' "modules/$image"
+    debugfs -R 'stat /etc/boot-core-extent' "modules/$image"
+    debugfs -R 'stat /etc/boot-core-sparse' "modules/$image"
+  ) > "$workdir/mixed-mapping.log" 2>&1
+  grep -Fq 'EXTENTS:' "$workdir/mixed-mapping.log"
+  grep -Fq '(IND)' "$workdir/mixed-mapping.log"
+  grep -Fq '(DIND)' "$workdir/mixed-mapping.log"
+  grep -Fq '(TIND)' "$workdir/mixed-mapping.log"
+fi
 if [[ $root_mode == readonly ]]; then
   (
     cd "$workdir"
@@ -183,7 +275,7 @@ case "$profile" in
   ext3-unsupported-journal)
     journal_block=$(debugfs -R 'bmap <8> 0' "$modules/$image" 2>/dev/null)
     [[ $journal_block =~ ^[1-9][0-9]*$ ]]
-    printf '\000\000\000\020' | dd of="$modules/$image" bs=1 \
+    printf '\000\000\000\002' | dd of="$modules/$image" bs=1 \
       seek="$((journal_block * 4096 + 40))" conv=notrunc status=none ;;
 esac
 if [[ $profile == ext4-default ]]; then
@@ -254,21 +346,41 @@ fi
 members=(boot.script)
 disk=()
 disk_digest=
+attach_disk () {
+  local id=$1 path=$2 options=${3:-}
+  disk+=(-drive "if=none,id=$id,format=raw,file=${path//,/,,}$options")
+  case "$arch" in
+    aarch64|riscv64) disk+=(-device "virtio-blk-device,drive=$id") ;;
+    loongarch64|mips64el) disk+=(-device "virtio-blk-pci,disable-legacy=on,drive=$id") ;;
+  esac
+}
 if [[ $root_device == initrd ]]; then
   members+=("$image")
+  if [[ -n $device_probe ]]; then
+    disk_image="$workdir/scratch.raw"
+    readonly_image="$workdir/scratch-ro.raw"
+    truncate -s 3T "$disk_image"
+    truncate -s 16M "$readonly_image"
+    printf 'Hurd boot device scratch\n' |
+      dd of="$disk_image" bs=512 seek=2048 conv=notrunc status=none
+    printf 'Hurd boot device read-only\n' |
+      dd of="$readonly_image" bs=512 seek=2048 conv=notrunc status=none
+    readonly_digest=$(sha256sum < "$readonly_image")
+    attach_disk scratch "$disk_image"
+    attach_disk scratch-ro "$readonly_image" ',readonly=on'
+  fi
 else
   disk_image="$modules/$image"
+  if [[ $profile == ext2-large-device ]]; then
+    truncate -s 2T "$disk_image"
+  fi
   if [[ $root_mode == readonly || -n $reject ]]; then
     disk_digest=$(sha256sum < "$disk_image")
   fi
-  disk=(-drive "if=none,id=root,format=raw,file=${disk_image//,/,,}")
-  case "$arch" in
-    aarch64|riscv64)
-      disk+=(-global virtio-mmio.force-legacy=false
-             -device virtio-blk-device,drive=root) ;;
-    loongarch64|mips64el)
-      disk+=(-device virtio-blk-pci,disable-legacy=on,drive=root) ;;
-  esac
+  attach_disk root "$disk_image"
+fi
+if [[ ${#disk[@]} != 0 && ( $arch == aarch64 || $arch == riscv64 ) ]]; then
+  disk=(-global virtio-mmio.force-legacy=false "${disk[@]}")
 fi
 members+=(ld.so.1 ext2fs.static)
 (
@@ -278,9 +390,26 @@ members+=(ld.so.1 ext2fs.static)
 )
 
 status=0
-timeout "${HURD_BOOT_TIMEOUT:-25s}" "qemu-system-$arch" "${machine[@]}" \
-    -m "$memory" -monitor none -no-reboot -kernel "$kernel" -append '-v' \
-    -initrd "$workdir/boot.cpio" "${disk[@]}" > "$workdir/serial.log" 2>&1 || status=$?
+qemu=(timeout "${HURD_BOOT_TIMEOUT:-25s}" "qemu-system-$arch" "${machine[@]}"
+      -m "$memory" -smp "$cpus" -monitor none -no-reboot -kernel "$kernel"
+      -append "$kernel_args" -initrd "$workdir/boot.cpio" "${disk[@]}")
+if [[ -n $device_probe ]]; then
+  mkfifo "$workdir/serial.in"
+  exec {serial_input}<>"$workdir/serial.in"
+  "${qemu[@]}" -nic none <&"$serial_input" > "$workdir/serial.log" 2>&1 &
+  qemu_pid=$!
+  while kill -0 "$qemu_pid" 2>/dev/null; do
+    if grep -Fq 'Hurd serial input ready' "$workdir/serial.log"; then
+      printf 'hurd-serial-42' >&"$serial_input"
+      break
+    fi
+    sleep 0.1
+  done
+  wait "$qemu_pid" || status=$?
+  exec {serial_input}>&-
+else
+  "${qemu[@]}" > "$workdir/serial.log" 2>&1 || status=$?
+fi
 tail -35 "$workdir/serial.log"
 if [[ $status != 0 && $status != 124 ]]; then
   exit "$status"
@@ -318,19 +447,76 @@ required=('Hurd auth and uname passed' 'Hurd pthread and TLS passed'
 if [[ $profile == ext4-default ]]; then
   required+=('Hurd ext4 metadata passed')
 fi
+if [[ $profile == ext4-mixed ]]; then
+  required+=('Hurd ext4 mixed mapping passed')
+fi
 if [[ $profile == ext3-replay ]]; then
   required+=('Hurd ext3 journal replay passed')
 fi
 if [[ $checks == full ]]; then
-  required+=('Hurd fork and waitpid passed' 'Hurd signal handling passed')
+  required+=('Hurd fork and waitpid passed' 'Hurd exec passed' 'Hurd signal handling passed')
 fi
 result=0
+strict_io_marker="Hurd strict SMP VirtIO I/O and flush completed: $cpus slots"
+if [[ -n $device_probe ]]; then
+  for device in vd0 vd1; do
+    if ! grep -Fq "$device: VirtIO block" "$workdir/serial.log"; then
+      printf 'Missing VirtIO disk probe: %s\n' "$device" >&2
+      result=1
+    fi
+  done
+  if grep -Eq '(^|[[:space:].])panic[ :]' < <(tr -d '\r' < "$workdir/serial.log"); then
+    printf 'Kernel panic in device test\n' >&2
+    result=1
+  fi
+  required+=("Hurd Mach running CPU slots: $cpus" 'Hurd timer wakeup passed'
+            'Hurd VirtIO read-only disk passed'
+            'Hurd VirtIO concurrent read/write and flush past 2 TiB passed'
+            'Hurd serial console round trip passed' 'Hurd device probe exited successfully')
+  if [[ $strict_smp == 1 ]]; then
+    required+=("$strict_io_marker" "Hurd strict SMP VirtIO passed: $cpus slots")
+  elif [[ $all_slots == 1 ]]; then
+    required+=("Hurd all-slot SMP VirtIO passed: $cpus slots")
+  fi
+fi
 for check in "${required[@]}"; do
   if ! grep -Fqx "$check" < <(tr -d '\r' < "$workdir/serial.log"); then
     printf 'Missing boot test result: %s\n' "$check" >&2
     result=1
   fi
 done
+if [[ -n $device_probe ]] &&
+   { [[ $result == 0 ]] ||
+     { [[ $strict_smp == 1 ]] &&
+       grep -Fqx "$strict_io_marker" < <(tr -d '\r' < "$workdir/serial.log"); }; }; then
+  if [[ $(sha256sum < "$readonly_image") != "$readonly_digest" ]]; then
+    printf 'Read-only scratch disk changed\n' >&2
+    exit 1
+  fi
+  printf 'Hurd boot device scratch\n' |
+    dd bs=512 count=1 conv=sync iflag=fullblock status=none > "$workdir/scratch-seed.expected"
+  dd if="$disk_image" bs=512 skip=2048 count=1 status=none > "$workdir/scratch-seed.actual"
+  if ! cmp "$workdir/scratch-seed.expected" "$workdir/scratch-seed.actual"; then
+    printf 'Low-sector scratch seed changed\n' >&2
+    exit 1
+  fi
+  for worker in 0 1 2 3; do
+    printf 'Hurd worker %u round 32\n' "$worker" |
+      dd bs=512 count=1 conv=sync iflag=fullblock status=none
+  done > "$workdir/scratch-workers.expected"
+  dd if="$disk_image" bs=512 skip="$(( (1 << 32) + 2048 ))" count=4 status=none \
+    > "$workdir/scratch-workers.actual"
+  if ! cmp "$workdir/scratch-workers.expected" "$workdir/scratch-workers.actual"; then
+    printf 'Final high-sector worker writes did not persist\n' >&2
+    exit 1
+  fi
+  if [[ $strict_smp == 1 ]]; then
+    printf 'Host disk checks passed after strict SMP VirtIO I/O (%s CPU slots)\n' "$cpus"
+  fi
+  if [[ $result == 0 ]]; then
+    printf 'Device test passed: serial, timer and read-only/writable VirtIO (%s CPU slots)\n' "$cpus"
+  fi
+fi
 if [[ $result == 0 && $root_device == virtio ]]; then
   if [[ $root_mode == writable ]]; then
     debugfs -R 'cat /tmp/boot-core-write' "$modules/$image" \
