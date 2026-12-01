@@ -19,6 +19,7 @@
    Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111, USA. */
 
 #include <assert-backtrace.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -208,6 +209,39 @@ dclose (struct store *store)
   store->port = MACH_PORT_NULL;
 }
 
+#ifdef DEV_GET_RECORDS64
+static error_t
+get_records64 (device_t device, size_t *block_size, store_offset_t *records)
+{
+  dev_status_data_t sizes;
+  mach_msg_type_number_t count = DEV_STATUS_MAX;
+  error_t err = device_get_status (device, DEV_GET_RECORDS64, sizes, &count);
+
+  if (err == D_INVALID_OPERATION || err == EOPNOTSUPP || err == EINVAL)
+    return EOPNOTSUPP;
+  if (err)
+    return dev_error (err);
+  if (count == DEV_STATUS_MAX)
+    return EOPNOTSUPP;
+  if (count != DEV_GET_RECORDS64_COUNT)
+    return EIO;
+
+  uint64_t length = (uint32_t) sizes[DEV_GET_RECORDS64_DEVICE_RECORDS_LO]
+    | (uint64_t) (uint32_t) sizes[DEV_GET_RECORDS64_DEVICE_RECORDS_HI] << 32;
+  int record_size = sizes[DEV_GET_RECORDS64_RECORD_SIZE];
+  if (length == 0)
+    return EOPNOTSUPP;
+  if (record_size <= 0 || (record_size & (record_size - 1)))
+    return EIO;
+  if (length > INT64_MAX / (uint64_t) record_size)
+    return EOVERFLOW;
+
+  *block_size = record_size;
+  *records = length;
+  return 0;
+}
+#endif
+
 /* Return 0 if STORE's range is enforce by the kernel, otherwise an error.  */
 static error_t
 enforced (struct store *store)
@@ -222,6 +256,17 @@ enforced (struct store *store)
   else
     /* See if the the current (one) range is that the kernel is enforcing. */
     {
+#ifdef DEV_GET_RECORDS64
+      size_t block_size;
+      store_offset_t records;
+
+      err = get_records64 (store->port, &block_size, &records);
+      if (!err)
+	return block_size == store->block_size && records == store->runs[0].length
+	  ? 0 : EINVAL;
+      if (err != EOPNOTSUPP)
+	return err;
+#endif
 #ifdef DEV_GET_RECORDS
       err =
 	device_get_status (store->port, DEV_GET_RECORDS, sizes, &sizes_len);
@@ -350,12 +395,20 @@ STORE_STD_CLASS (device);
 error_t
 store_device_create (device_t device, int flags, struct store **store)
 {
-  struct store_run run;
+  struct store_run run = { 0 };
   size_t block_size = 0;
   dev_status_data_t sizes;
   mach_msg_type_number_t sizes_len = DEV_STATUS_MAX;
   error_t err;
 
+#ifdef DEV_GET_RECORDS64
+  err = get_records64 (device, &block_size, &run.length);
+  if (!err)
+    return _store_device_create (device, flags | STORE_ENFORCED,
+				 block_size, &run, 1, store);
+  if (err != EOPNOTSUPP)
+    return err;
+#endif
 #ifdef DEV_GET_RECORDS
   err = device_get_status (device, DEV_GET_RECORDS, sizes, &sizes_len);
   if (! err && sizes_len == DEV_GET_RECORDS_COUNT)
