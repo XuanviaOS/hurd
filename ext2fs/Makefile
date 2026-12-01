@@ -30,3 +30,8 @@ LDLIBS = -lpthread $(and $(HAVE_LIBBZ2),-lbz2) $(and $(HAVE_LIBZ),-lz)
 include ../Makeconf
 
 ext2fs.static: $(boot-store-types:%=../libstore/libstore_%.a)
+
+ext-aliases = $(addprefix $(DESTDIR)$(installationdir)/,ext3fs ext4fs)
+install: $(ext-aliases)
+$(ext-aliases): $(DESTDIR)$(installationdir)/ext2fs
+	ln -sf $(<F) $@
