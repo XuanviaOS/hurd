@@ -54,9 +54,12 @@ By default the test boots a generated root image as a GNU Mach newc initrd.
 Set HURD_BOOT_ROOT=virtio to attach the root image to a QEMU VirtIO block
 device and boot GNU Mach's vd0.  The VirtIO test checks the disk image with
 e2fsck after QEMU exits and compares the file written by PID 1 on writable
-profiles.  The probe runs as PID 1 and checks authentication, pthread TLS,
-filesystem access, fork/waitpid, exec with arguments and environment, and
-signal delivery.  Set
+profiles.  With GNU Mach slice support, set HURD_BOOT_ROOT=virtio-gpt or
+HURD_BOOT_ROOT=virtio-mbr to use the first partition (vd0s1) instead.
+These modes additionally require sfdisk and check that every sector outside
+the root partition is unchanged.  The probe runs as PID 1 and checks
+authentication, pthread TLS, filesystem access, fork/waitpid, exec with
+arguments and environment, and signal delivery.  Set
 HURD_BOOT_CHECKS=filesystem to check PID 1, TLS, and the filesystem without
 running the fork, exec and signal checks.
 Build the same probe with -static to test static PID 1 separately.  The
@@ -69,6 +72,21 @@ The script keeps the image and serial log in the printed output directory.
 Increase HURD_BOOT_TIMEOUT if the default 25 seconds is too short.  This
 is a direct GNU Mach boot test, not a test of the hosted /bin/boot loader.
 
+For a single-disk MIPS64EL boot through Loongson3 UEFI and GRUB instead of
+the default Malta direct boot, see fstests/README.loongson3-uefi.md.
+
+For a single-disk AArch64 boot, set HURD_BOOT_ROOT=virtio-gpt and
+HURD_BOOT_AARCH64_UBOOT to the qemu_arm64 build of U-Boot (u-boot.bin).
+This mode requires one vCPU, mkimage from U-Boot, dosfstools, and mtools.
+It generates a device tree for the test's QEMU virt machine, places it,
+GNU Mach, and the bootstrap archive in the FAT boot partition, and boots
+the disk with U-Boot instead of QEMU's direct loader. The FAT partition
+is marked bootable in GPT but is not an EFI system partition, so U-Boot
+can find the boot script without writing EFI variables to the test disk.
+The test retains a pristine .img and boots a copy. The image is a test
+fixture, not an installer, and its device tree is specific to that QEMU
+configuration.
+
 For the optional UART, timer, and concurrent VirtIO device tests, see
 fstests/README.boot-devices.md for the target probe build and QEMU matrix.
 
@@ -79,7 +97,10 @@ The last argument selects the filesystem profile:
         Requires VirtIO and DEV_GET_RECORDS64 in GNU Mach and its headers;
         verifies discovery of the device, not I/O above 2 TiB.
   ext3: writable with the supported internal journal in writeback mode,
-        with the same checks as ext2.
+        with the same checks as ext2 plus a cleared recovery flag after
+        a clean remount. Requires a VirtIO disk with cache-flush support.
+  ext3-no-flush: the GNU Mach initrd has no cache flush RPC; a clean ext3
+        root must mount read-only and reject writable remounts.
   ext3-dirty: a committed transaction awaiting recovery forces read-only.
         The guest reads the original block and the disk image stays intact.
   ext3-replay: the same dirty journal is replayed with --replay-journal.
@@ -114,6 +135,11 @@ An extent filesystem that needs journal recovery must be recovered
 before it can be mounted by this translator.  ext3 replay is opt-in and
 limited to supported internal journals without journal checksums; other
 unclean ext3 journals require external recovery before writable use.
+On stores that cannot flush, a supported ext3 filesystem is mounted
+read-only.  If an active journal loses that guarantee, the translator stops
+rather than acknowledging a commit or clearing the recovery flag.
+The installation provides ext3fs and ext4fs as aliases for ext2fs so
+mount can use either filesystem type without bypassing these checks.
 
 ** Historical toolchain bootstrap
 

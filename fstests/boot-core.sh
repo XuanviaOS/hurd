@@ -5,7 +5,7 @@ export LC_ALL=C
 if [[ $# != 6 && $# != 7 ]]; then
   printf 'Usage: bash %s ARCH KERNEL HURD-STAGE SYSROOT PROBE OUTPUT-DIR [PROFILE]\n' "$0" >&2
   printf '%s\n' 'Profiles: ext2 ext2-large-device ext3 ext3-dirty ext3-replay' \
-    '          ext3-unsupported-journal' \
+    '          ext3-no-flush ext3-unsupported-journal' \
     '          ext3-replay-invalid' \
     '          ext4 ext4-default ext4-mixed' \
     '          ext4-dirty ext4-unsupported-feature ext4-bad-super-checksum' \
@@ -21,6 +21,12 @@ output=$6
 profile=${7:-ext2}
 checks=${HURD_BOOT_CHECKS:-full}
 root_device=${HURD_BOOT_ROOT:-initrd}
+uefi_firmware=${HURD_BOOT_LOONGSON3_FIRMWARE:-}
+uefi_grub=${HURD_BOOT_LOONGSON3_GRUB_BUILD:-}
+uboot_firmware=${HURD_BOOT_AARCH64_UBOOT:-}
+firmware_boot=
+firmware_handoff='Hurd boot test: firmware loader is handing off to GNU Mach'
+partition_table=
 device_probe=${HURD_BOOT_DEVICE_PROBE:-}
 cpus=${HURD_BOOT_CPUS:-1}
 strict_smp=${HURD_BOOT_STRICT_SMP:-0}
@@ -31,12 +37,41 @@ case "$checks" in
 esac
 case "$root_device" in
   initrd|virtio) ;;
+  virtio-gpt) partition_table=gpt ;;
+  virtio-mbr) partition_table=dos ;;
   *) printf 'Unsupported root device: %s\n' "$root_device" >&2; exit 2 ;;
 esac
 case "$cpus" in
   1|2|4) ;;
   *) printf 'HURD_BOOT_CPUS must be 1, 2 or 4\n' >&2; exit 2 ;;
 esac
+if [[ -n $uefi_firmware || -n $uefi_grub ]]; then
+  if [[ -z $uefi_firmware || -z $uefi_grub ||
+        $arch != mips64el || $root_device != virtio-gpt || $cpus != 1 ]]; then
+    printf '%s\n' 'Loongson3 UEFI requires both firmware and GRUB paths, mips64el, virtio-gpt and one CPU' >&2
+    exit 2
+  fi
+  uefi_firmware=$(realpath -e -- "$uefi_firmware")
+  uefi_grub=$(realpath -e -- "$uefi_grub")
+  if [[ ! -f $uefi_firmware || ! -x $uefi_grub/grub-mkimage ||
+        ! -f $uefi_grub/grub-core/linux.mod ]]; then
+    printf '%s\n' 'Loongson3 UEFI needs a firmware file and a built mips64el-efi GRUB tree' >&2
+    exit 2
+  fi
+  firmware_boot=loongson3-virt
+fi
+if [[ -n $uboot_firmware ]]; then
+  if [[ $arch != aarch64 || $root_device != virtio-gpt || $cpus != 1 ]]; then
+    printf '%s\n' 'AArch64 U-Boot requires aarch64, virtio-gpt and one CPU' >&2
+    exit 2
+  fi
+  uboot_firmware=$(realpath -e -- "$uboot_firmware")
+  if [[ ! -f $uboot_firmware ]] || ! command -v mkimage >/dev/null; then
+    printf '%s\n' 'AArch64 U-Boot needs a firmware file and mkimage' >&2
+    exit 2
+  fi
+  firmware_boot=qemu-arm64
+fi
 if [[ $cpus != 1 && -z $device_probe ]]; then
   printf 'HURD_BOOT_CPUS > 1 requires HURD_BOOT_DEVICE_PROBE to check online CPUs\n' >&2
   exit 2
@@ -71,7 +106,19 @@ case "$profile" in
       printf '%s requires HURD_BOOT_ROOT=virtio\n' "$profile" >&2
       exit 2
     fi ;;
-  ext3|ext3-replay|ext3-replay-invalid) features+=,has_journal ;;
+  ext3|ext3-replay|ext3-replay-invalid)
+    if [[ $root_device == initrd ]]; then
+      printf '%s requires a flush-capable VirtIO root\n' "$profile" >&2
+      exit 2
+    fi
+    features+=,has_journal ;;
+  ext3-no-flush)
+    if [[ $root_device != initrd ]]; then
+      printf '%s requires the GNU Mach initrd (no cache flush RPC)\n' "$profile" >&2
+      exit 2
+    fi
+    root_mode=readonly
+    features+=,has_journal ;;
   ext3-dirty|ext3-unsupported-journal)
     root_mode=readonly
     features+=,has_journal ;;
@@ -107,16 +154,26 @@ if [[ $all_slots == 1 ]]; then
   kernel_args+=' mach-smp=default'
 fi
 case "$arch" in
-  aarch64) machine=(-machine virt,gic-version=2 -cpu cortex-a53 -nographic) ;;
+  aarch64)
+    machine=(-machine virt,gic-version=2 -cpu cortex-a53 -nographic)
+    if [[ -n $uboot_firmware ]]; then
+      machine+=(-nic none -bios "$uboot_firmware")
+    fi ;;
   riscv64) machine=(-machine virt -nographic) ;;
   loongarch64) machine=(-machine virt -cpu la464 -nographic) ;;
   mips64el)
-    machine=(-machine malta -cpu MIPS64R2-generic -display none
-             -serial null -serial null -serial stdio)
-    if [[ $cpus != 1 ]]; then
-      kernel_args+=" mach-cpus=$cpus"
-    fi
-    memory=256M ;;
+    if [[ -n $uefi_firmware ]]; then
+      machine=(-machine loongson3-virt -cpu Loongson-3A4000 -nographic
+               -nic none -bios "$uefi_firmware")
+      kernel_args+=' mach-platform=loongson3-virt mach-cpus=1'
+    else
+      machine=(-machine malta -cpu MIPS64R2-generic -display none
+               -serial null -serial null -serial stdio)
+      if [[ $cpus != 1 ]]; then
+        kernel_args+=" mach-cpus=$cpus"
+      fi
+      memory=256M
+    fi ;;
   *) printf 'Unsupported architecture: %s\n' "$arch" >&2; exit 2 ;;
 esac
 
@@ -334,6 +391,9 @@ fi
     root_name='${root-disk}'
   else
     root_name=vd0
+    if [[ -n $partition_table ]]; then
+      root_name=vd0s1
+    fi
   fi
   printf '/lib/%s %s\n' "$loader" '/hurd/exec $(exec-task=task-create)'
   replay_option=
@@ -344,18 +404,88 @@ fi
 } > "$modules/boot.script"
 
 members=(boot.script)
+if [[ $root_device == initrd ]]; then
+  members+=("$image")
+fi
+members+=(ld.so.1 ext2fs.static)
+(
+  cd "$modules"
+  printf '%s\n' "${members[@]}" |
+    cpio --quiet --create --format=newc > "$workdir/boot.cpio"
+)
+
 disk=()
 disk_digest=
+slice_guard_digest=
+slice_guard () {
+  {
+    dd if="$disk_image" bs=1M count="$((slice_start * 512))" iflag=count_bytes status=none
+    dd if="$disk_image" bs=1M skip="$((slice_end * 512))" iflag=skip_bytes status=none
+  } | sha256sum
+}
+install_loongson3_loader () {
+  cat > "$workdir/grub.cfg" <<EOF
+terminal_input console
+terminal_output console
+set root=(hd0,gpt3)
+linux /gnumach $kernel_args
+initrd /boot.cpio
+echo '$firmware_handoff'
+boot
+EOF
+  "$uefi_grub/grub-mkimage" -d "$uefi_grub/grub-core" -O mips64el-efi \
+    -o "$workdir/BOOTMIPS.EFI" -c "$workdir/grub.cfg" -p / \
+    normal linux boot echo terminal part_gpt fat
+  mmd -i "$workdir/boot.fat" ::/EFI ::/EFI/BOOT
+  mcopy -i "$workdir/boot.fat" "$workdir/BOOTMIPS.EFI" ::/EFI/BOOT/BOOTMIPS.EFI
+}
+install_aarch64_loader () {
+  cat > "$workdir/boot.cmd" <<EOF
+if load virtio 0:3 0x40400000 /gnumach && load virtio 0:3 0x44000000 /boot.cpio; then
+  setenv initrd_bytes \${filesize}
+  if load virtio 0:3 0x48000000 /virt.dtb; then
+    setenv bootargs $kernel_args
+    echo '$firmware_handoff'
+    booti 0x40400000 0x44000000:\${initrd_bytes} 0x48000000
+  fi
+fi
+EOF
+  mkimage -A arm64 -T script -C none -n 'Hurd boot test' \
+    -d "$workdir/boot.cmd" "$workdir/boot.scr" > "$workdir/mkimage.log"
+  timeout 10s qemu-system-aarch64 "${machine[@]}" -machine "dumpdtb=${workdir//,/,,}/virt.dtb" \
+    -m "$memory" -smp "$cpus" -monitor none "${disk[@]}" > "$workdir/dumpdtb.log" 2>&1
+  mcopy -i "$workdir/boot.fat" "$workdir/boot.scr" ::/boot.scr
+  mcopy -i "$workdir/boot.fat" "$workdir/virt.dtb" ::/virt.dtb
+}
+build_boot_partition () {
+  truncate -s "$((boot_sectors * 512))" "$workdir/boot.fat"
+  mkfs.fat -F 32 "$workdir/boot.fat" > "$workdir/fat.log"
+  case "$firmware_boot" in
+    loongson3-virt) install_loongson3_loader ;;
+    qemu-arm64) install_aarch64_loader ;;
+  esac
+  mcopy -i "$workdir/boot.fat" "$kernel" ::/gnumach
+  mcopy -i "$workdir/boot.fat" "$workdir/boot.cpio" ::/boot.cpio
+  dd if="$workdir/boot.fat" of="$disk_image" bs=1M seek="$((boot_start * 512))" \
+    oflag=seek_bytes conv=notrunc,sparse status=none
+}
 attach_disk () {
   local id=$1 path=$2 options=${3:-}
+  if [[ ${#disk[@]} == 0 && ( $arch == aarch64 || $arch == riscv64 ) ]]; then
+    disk+=(-global virtio-mmio.force-legacy=false)
+  fi
   disk+=(-drive "if=none,id=$id,format=raw,file=${path//,/,,}$options")
   case "$arch" in
     aarch64|riscv64) disk+=(-device "virtio-blk-device,drive=$id") ;;
-    loongarch64|mips64el) disk+=(-device "virtio-blk-pci,disable-legacy=on,drive=$id") ;;
+    loongarch64|mips64el)
+      if [[ -n $uefi_firmware ]]; then
+        disk+=(-device "virtio-blk-pci,disable-legacy=off,drive=$id")
+      else
+        disk+=(-device "virtio-blk-pci,disable-legacy=on,drive=$id")
+      fi ;;
   esac
 }
 if [[ $root_device == initrd ]]; then
-  members+=("$image")
   if [[ -n $device_probe ]]; then
     disk_image="$workdir/scratch.raw"
     readonly_image="$workdir/scratch-ro.raw"
@@ -374,25 +504,59 @@ else
   if [[ $profile == ext2-large-device ]]; then
     truncate -s 2T "$disk_image"
   fi
+  if [[ -n $partition_table ]]; then
+    disk_image="$workdir/root-$partition_table.raw"
+    slice_start=2048
+    image_bytes=$(stat -c %s "$modules/$image")
+    (( image_bytes > 0 && image_bytes % 512 == 0 ))
+    slice_sectors=$((image_bytes / 512))
+    slice_end=$((slice_start + slice_sectors))
+    disk_sectors=$((slice_end + 4096))
+    if [[ -n $firmware_boot ]]; then
+      boot_start=$((((slice_end + 4095) / 2048) * 2048))
+      boot_sectors=$((40 * 2048))
+      disk_sectors=$((boot_start + boot_sectors + 2048))
+    fi
+    truncate -s "$((disk_sectors * 512))" "$disk_image"
+    {
+      printf 'label: %s\n' "$partition_table"
+      printf 'start=%s,size=%s,type=L\n' "$slice_start" "$slice_sectors"
+      printf 'start=%s,size=2048,type=L\n' "$slice_end"
+      case "$firmware_boot" in
+        loongson3-virt)
+          printf 'start=%s,size=%s,type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B\n' \
+            "$boot_start" "$boot_sectors" ;;
+        qemu-arm64)
+          printf 'start=%s,size=%s,type=L,attrs="LegacyBIOSBootable"\n' \
+            "$boot_start" "$boot_sectors" ;;
+      esac
+    } | sfdisk "$disk_image" > "$workdir/partition.log"
+    dd if="$modules/$image" of="$disk_image" bs=1M seek="$((slice_start * 512))" \
+      oflag=seek_bytes conv=notrunc,sparse status=none
+    printf 'Hurd neighboring partition must stay unchanged\n' |
+      dd of="$disk_image" bs=512 seek="$slice_end" conv=notrunc status=none
+  fi
+  attach_disk root "$disk_image"
+  if [[ -n $partition_table ]]; then
+    if [[ -n $firmware_boot ]]; then
+      build_boot_partition
+      pristine_image="$workdir/xuanvia-$arch-$firmware_boot-$profile.img"
+      cp --reflink=auto --sparse=always "$disk_image" "$pristine_image"
+      printf 'Firmware boot image: %s\n' "$pristine_image"
+    fi
+    slice_guard_digest=$(slice_guard)
+  fi
   if [[ $root_mode == readonly || -n $reject ]]; then
     disk_digest=$(sha256sum < "$disk_image")
   fi
-  attach_disk root "$disk_image"
 fi
-if [[ ${#disk[@]} != 0 && ( $arch == aarch64 || $arch == riscv64 ) ]]; then
-  disk=(-global virtio-mmio.force-legacy=false "${disk[@]}")
-fi
-members+=(ld.so.1 ext2fs.static)
-(
-  cd "$modules"
-  printf '%s\n' "${members[@]}" |
-    cpio --quiet --create --format=newc > "$workdir/boot.cpio"
-)
-
 status=0
 qemu=(timeout "${HURD_BOOT_TIMEOUT:-25s}" "qemu-system-$arch" "${machine[@]}"
-      -m "$memory" -smp "$cpus" -monitor none -no-reboot -kernel "$kernel"
-      -append "$kernel_args" -initrd "$workdir/boot.cpio" "${disk[@]}")
+      -m "$memory" -smp "$cpus" -monitor none -no-reboot)
+if [[ -z $firmware_boot ]]; then
+  qemu+=(-kernel "$kernel" -append "$kernel_args" -initrd "$workdir/boot.cpio")
+fi
+qemu+=("${disk[@]}")
 if [[ -n $device_probe ]]; then
   mkfifo "$workdir/serial.in"
   exec {serial_input}<>"$workdir/serial.in"
@@ -414,8 +578,16 @@ tail -35 "$workdir/serial.log"
 if [[ $status != 0 && $status != 124 ]]; then
   exit "$status"
 fi
-if [[ $root_device == virtio ]]; then
+if [[ -n $firmware_boot ]] && ! grep -Fq "$firmware_handoff" "$workdir/serial.log"; then
+  printf 'Missing firmware loader handoff for %s\n' "$firmware_boot" >&2
+  exit 1
+fi
+if [[ $root_device != initrd ]]; then
   grep -Fq 'vd0: VirtIO block' "$workdir/serial.log"
+  if [[ -n $partition_table && $(slice_guard) != "$slice_guard_digest" ]]; then
+    printf 'VirtIO root writes escaped the filesystem partition\n' >&2
+    exit 1
+  fi
   if [[ -n $disk_digest && $(sha256sum < "$disk_image") != "$disk_digest" ]]; then
     printf 'Read-only or rejected root image changed on disk\n' >&2
     exit 1
@@ -435,6 +607,9 @@ case "$profile" in
   ext3|ext3-replay) grep -Fq 'journaling enabled on' "$workdir/serial.log" ;;
   ext3-dirty)
     grep -Fq 'the journal needs recovery: read-only until e2fsck' "$workdir/serial.log"
+    ! grep -Fq 'journaling enabled on' "$workdir/serial.log" || exit 1 ;;
+  ext3-no-flush)
+    grep -Fq 'mounted read-only because the store cannot flush the journal' "$workdir/serial.log"
     ! grep -Fq 'journaling enabled on' "$workdir/serial.log" || exit 1 ;;
   ext3-unsupported-journal)
     grep -Fq 'mounted read-only because the journal uses an unsupported format' "$workdir/serial.log"
@@ -517,7 +692,12 @@ if [[ -n $device_probe ]] &&
     printf 'Device test passed: serial, timer and read-only/writable VirtIO (%s CPU slots)\n' "$cpus"
   fi
 fi
-if [[ $result == 0 && $root_device == virtio ]]; then
+if [[ $result == 0 && $root_device != initrd ]]; then
+  if [[ -n $partition_table ]]; then
+    dd if="$disk_image" of="$workdir/booted.$image" bs=1M skip="$((slice_start * 512))" \
+      count="$image_bytes" iflag=skip_bytes,count_bytes conv=sparse status=none
+    mv -- "$workdir/booted.$image" "$modules/$image"
+  fi
   if [[ $root_mode == writable ]]; then
     debugfs -R 'cat /tmp/boot-core-write' "$modules/$image" \
       > "$workdir/persisted.bin" 2> "$workdir/persisted.log"
@@ -533,9 +713,11 @@ if [[ $result == 0 && $root_device == virtio ]]; then
       printf 'Replayed journal data did not persist\n' >&2
       exit 1
     fi
-    dumpe2fs -h "$modules/$image" > "$workdir/replayed-superblock.log" 2>&1
+  fi
+  if [[ $profile == ext3 || $profile == ext3-replay ]]; then
+    dumpe2fs -h "$modules/$image" > "$workdir/superblock.log" 2>&1
     if grep -Eq '^Filesystem features:.*[[:space:]]needs_recovery([[:space:]]|$)' \
-      "$workdir/replayed-superblock.log"; then
+      "$workdir/superblock.log"; then
       printf 'Filesystem still needs recovery after clean read-only remount\n' >&2
       exit 1
     fi
