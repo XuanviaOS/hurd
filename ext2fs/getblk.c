@@ -301,7 +301,7 @@ struct ext4_extent_leaf
 };
 
 static int
-extent_blocks_valid (uint64_t start, unsigned int length)
+file_blocks_valid (uint64_t start, unsigned int length)
 {
   return start >= group_desc_block_end
          && start + length <= le32toh (sblock->s_blocks_count);
@@ -325,7 +325,7 @@ extent_leaf_lookup (const char *entries, unsigned int count, block_t logical,
       uint64_t physical = ((uint64_t) le16toh (extent.physical_high) << 32)
 			  | le32toh (extent.physical_low);
       if (!length || start < lower || start + length > upper
-	  || !extent_blocks_valid (physical, length))
+	  || !file_blocks_valid (physical, length))
 	return EIO;
       lower = start + length;
       if (!unwritten && logical >= start && logical < lower)
@@ -401,7 +401,7 @@ extent_lookup (struct node *node, block_t logical, block_t *disk_block)
 	    }
 	  child = ((uint64_t) le16toh (index.child_high) << 32)
 		  | le32toh (index.child_low);
-	  if (!extent_blocks_valid (child, 1))
+	  if (!file_blocks_valid (child, 1))
 	    goto out;
 	  child_lower = start;
 	}
@@ -439,6 +439,61 @@ out:
   return err;
 }
 
+static error_t
+ext4_indirect_lookup (const struct ext2_inode_info *info, block_t logical,
+		     block_t *disk_block)
+{
+  uint64_t index = logical;
+  uint64_t span = 1;
+  unsigned int slot;
+
+  if (index < EXT2_NDIR_BLOCKS)
+    slot = index;
+  else
+    {
+      index -= EXT2_NDIR_BLOCKS;
+      for (slot = EXT2_IND_BLOCK; slot <= EXT2_TIND_BLOCK; slot++)
+	{
+	  span *= addr_per_block;
+	  if (index < span)
+	    break;
+	  index -= span;
+	}
+      if (slot > EXT2_TIND_BLOCK)
+	return EIO;
+    }
+
+  block_t physical = le32toh (info->i_data[slot]);
+  for (;;)
+    {
+      if (!physical)
+	return EINVAL;
+      if (!file_blocks_valid (physical, 1))
+	return EIO;
+      if (span == 1)
+	{
+	  *disk_block = physical;
+	  return 0;
+	}
+
+      void *data = NULL;
+      size_t size = 0;
+      error_t err = store_read (store,
+				(store_offset_t) physical << log2_dev_blocks_per_fs_block,
+				block_size, &data, &size);
+      span /= addr_per_block;
+      if (!err && size == block_size)
+	physical = ext4_get_le32 (data + (index / span) * sizeof (uint32_t));
+      else if (!err || err == EINVAL)
+	err = EIO;
+      if (size)
+	munmap (data, size);
+      if (err)
+	return err;
+      index %= span;
+    }
+}
+
 /* Returns in DISK_BLOCK the disk block corresponding to BLOCK in NODE.
    If there is no such block yet, but CREATE is true, then it is created,
    otherwise EINVAL is returned.  */
@@ -448,8 +503,9 @@ ext2_getblk (struct node *node, block_t block, int create, block_t *disk_block)
   error_t err;
   block_t indir, b;
   unsigned long addr_per_block = EXT2_ADDR_PER_BLOCK (sblock);
+  const struct ext2_inode_info *info = &diskfs_node_disknode (node)->info;
 
-  if (diskfs_node_disknode (node)->info.i_flags & EXT4_EXTENTS_FL)
+  if (info->i_flags & EXT4_EXTENTS_FL)
     {
       if (!EXT2_HAS_INCOMPAT_FEATURE (sblock, EXT4_FEATURE_INCOMPAT_EXTENTS))
 	return EIO;
@@ -462,15 +518,7 @@ ext2_getblk (struct node *node, block_t block, int create, block_t *disk_block)
     {
       if (create)
 	return EROFS;
-      if (block >= EXT2_NDIR_BLOCKS)
-	return EIO;
-      block_t physical = le32toh (diskfs_node_disknode (node)->info.i_data[block]);
-      if (!physical)
-	return EINVAL;
-      if (!extent_blocks_valid (physical, 1))
-	return EIO;
-      *disk_block = physical;
-      return 0;
+      return ext4_indirect_lookup (info, block, disk_block);
     }
 
   if (block > EXT2_NDIR_BLOCKS + addr_per_block +

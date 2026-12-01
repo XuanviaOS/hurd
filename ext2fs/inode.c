@@ -338,16 +338,6 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
 	      goto invalid_inode;
 	    }
 	}
-      if ((S_ISDIR (st->st_mode) || S_ISREG (st->st_mode) || S_ISLNK (st->st_mode))
-	  && !fast_symlink && !(info->i_flags & EXT4_EXTENTS_FL)
-	  && (di->i_block[EXT2_IND_BLOCK] || di->i_block[EXT2_DIND_BLOCK]
-	      || di->i_block[EXT2_TIND_BLOCK] || size > EXT2_NDIR_BLOCKS * block_size))
-	{
-	  ext2_warning ("ext4 indirect block mapping unsupported at inode %" PRIu64,
-			np->cache_id);
-	  err = EOPNOTSUPP;
-	  goto invalid_inode;
-	}
     }
   else if (S_ISDIR (st->st_mode))
     info->i_dir_acl = le32toh (di->i_dir_acl);
