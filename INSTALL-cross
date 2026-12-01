@@ -2,6 +2,103 @@ Cross-compiling the GNU Hurd                             -*- Outline -*-
 
 * READ HERE!
 
+** Building and staging the core services
+
+Use a target GCC, binutils, GNU MiG, and a target sysroot containing GNU
+Mach headers and a matching GNU/Hurd glibc.  MiG runs on the build machine
+and must generate stubs for the target.  For a MiG built out of tree, use
+a wrapper that passes the absolute path to its target migcom with -migcom.
+
+Set src, sysroot, host, tool_prefix, and mig to your source directory,
+target sysroot, Hurd triplet, Hurd toolchain prefix, and MiG wrapper path.
+The four 64-bit port host triplets are aarch64-unknown-gnu,
+riscv64-unknown-gnu, loongarch64-unknown-gnu, and mips64el-unknown-gnu.
+Run the following in an empty build directory outside the source tree.
+
+  PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR="$sysroot" \
+  PKG_CONFIG_LIBDIR="$sysroot/usr/lib/pkgconfig:$sysroot/usr/share/pkgconfig" \
+  CC="$tool_prefix-gcc --sysroot=$sysroot" LD="$tool_prefix-ld" \
+  OBJCOPY="$tool_prefix-objcopy" AR="$tool_prefix-ar" \
+  RANLIB="$tool_prefix-ranlib" MIG="$mig" \
+  "$src/configure" --build="$(sh "$src/config.guess")" --host="$host" \
+    --prefix= --disable-profile --enable-static-progs=ext2fs \
+    --without-parted --without-libcrypt --without-rump --without-libtirpc \
+    --without-libdaemon --without-libbz2 --without-libz
+  make -j4 install-core DESTDIR="$PWD/stage"
+
+Add the appropriate target directories to CPPFLAGS, LDFLAGS, and
+PKG_CONFIG_LIBDIR if the sysroot uses a multiarch layout.  Use a new build
+directory when changing the target, sysroot, or compiler options.
+
+`make core` builds the core programs.  `make install-core` also stages the
+Hurd libraries needed by the selected servers, system configuration files,
+and the startup helpers.  The root-layout prefix above gives stage/hurd,
+stage/lib, and stage/libexec.  A boot image must also supply the matching
+glibc runtime and loader and the root filesystem's normal image contents.
+To prepare Hurd headers before glibc is available, use
+`make install-headers DESTDIR="$PWD/headers"` with a separate staging path.
+
+** Testing the staged core services under QEMU
+
+With a target GNU Mach kernel, build the boot test with the same GNU/Hurd
+compiler and sysroot used to build the services.  Set arch to aarch64,
+riscv64, loongarch64, or mips64el and kernel to the corresponding GNU Mach
+boot image.  The script requires Bash, GNU cpio, e2fsprogs and QEMU.
+
+  "$tool_prefix-gcc" --sysroot="$sysroot" -Wall -O2 -pthread \
+    "$src/fstests/boot-core.c" -o boot-core
+  bash "$src/fstests/boot-core.sh" "$arch" "$kernel" "$PWD/stage" \
+    "$sysroot" ./boot-core "$PWD/boot-tests" ext2
+
+By default the test boots a generated root image as a GNU Mach newc initrd.
+Set HURD_BOOT_ROOT=virtio to attach the root image to a QEMU VirtIO block
+device and boot GNU Mach's vd0.  The VirtIO test checks the disk image with
+e2fsck after QEMU exits and compares the file written by PID 1 on writable
+profiles.  The probe runs as PID 1 and checks authentication, pthread TLS,
+filesystem access, fork/waitpid, and signal delivery.  Set
+HURD_BOOT_CHECKS=filesystem to check PID 1, TLS, and the filesystem without
+running the fork and signal checks.
+Build the same probe with -static to test static PID 1 separately.  The
+core servers still use the target shared libc and loader in both cases.
+Check that the compiler runtime as well as the probe and glibc target the
+ISA implemented by GNU Mach.  For example, -march=rv64gc alone does not
+remove vector instructions from a prebuilt libgcc linked into the image.
+The script keeps the image and serial log in the printed output directory.
+Increase HURD_BOOT_TIMEOUT if the default 25 seconds is too short.  This
+is a direct GNU Mach boot test, not a test of the hosted /bin/boot loader.
+
+The last argument selects the filesystem profile:
+
+  ext2: writable, including fsync and a read-only remount.
+  ext3: writable with the supported internal journal in writeback mode,
+        with the same checks as ext2.
+  ext3-dirty: a committed transaction awaiting recovery forces read-only.
+        The guest reads the original block and the disk image stays intact.
+  ext3-unsupported-journal: an unsupported clean journal forces read-only.
+  ext4: a clean image with a restricted feature set; tests an external
+        extent tree node, holes, unwritten extents, and EROFS for writes
+        and writable remounts.
+  ext4-default: a clean image with the host mke2fs defaults.  Tests the
+        ext4 read-only operations above, indexed directory enumeration and
+        lookup, existing-file O_CREAT, and inline and external translator
+        attributes.  The fixture checks for 64bit and metadata_csum.
+  ext4-bad-super-checksum: rejects an invalid superblock checksum.
+  ext4-bad-group-checksum: rejects an invalid group descriptor checksum.
+  ext4-dirty: rejects an extent filesystem with a committed transaction
+        awaiting journal recovery.
+  ext4-unsupported-feature: rejects a filesystem with inline_data enabled.
+
+The ext4 profiles use Linux-format inodes on clean, read-only extent
+filesystems.  The 64bit feature supports 64-byte group descriptors within
+the translator's 32-bit block address range.  Features such as bigalloc,
+inline_data, encryption, and external journals are unsupported.  The
+tested defaults come from e2fsprogs 1.47.2 and may vary with mkfs settings.
+An extent filesystem that needs journal recovery must be recovered
+before it can be mounted by this translator.  An unclean ext3 journal
+also requires external recovery before the filesystem can be writable.
+
+** Historical toolchain bootstrap
+
 The procedure described below -- albeit not completely obsolete, of course --
 is outdated a bit.  If you attempt to build a cross compiler, have a look at
 <http://www.gnu.org/software/hurd/toolchain/cross-gnu.html> for now.
