@@ -30,6 +30,7 @@
 #include <features.h>
 #include <inttypes.h>
 #include <mach/std_types.h>
+#include <mach/thread_status.h>
 #include <sys/types.h>
 #include <sys/time.h>
 #include <ucontext.h>
@@ -95,6 +96,8 @@ struct elf_siginfo
   int si_errno;			/* Errno.  */
 };
 
+#if defined (i386_THREAD_STATE) || defined (ALPHA_THREAD_STATE) \
+    || defined (AARCH64_THREAD_STATE)
 typedef gregset_t prgregset_t;
 typedef fpregset_t prfpregset_t;
 
@@ -114,6 +117,7 @@ struct elf_lwpstatus
   prfpregset_t pr_fpreg;	/* State of its floating-point registers.  */
 };
 typedef struct elf_lwpstatus lwpstatus_t;
+#endif
 
 
 __END_DECLS

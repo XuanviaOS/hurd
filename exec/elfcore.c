@@ -199,24 +199,37 @@ fetch_thread_fpregset (thread_t thread, prfpregset_t *fpregs)
 static inline void
 fetch_thread_regset (thread_t thread, prgregset_t *gregs)
 {
+  struct aarch64_thread_state state;
   mach_msg_type_number_t count = AARCH64_THREAD_STATE_COUNT;
-  _Static_assert (sizeof (prgregset_t) == sizeof (struct aarch64_thread_state),
+  _Static_assert (sizeof (*gregs) == sizeof (state),
 		  "thread state mismatch");
-  (void) thread_get_state (thread, AARCH64_THREAD_STATE,
-			   (thread_state_t) gregs, &count);
-  assert_backtrace (count == AARCH64_THREAD_STATE_COUNT);
+  error_t err = thread_get_state (thread, AARCH64_THREAD_STATE,
+				  (thread_state_t) &state, &count);
+  if (err == 0 && count == AARCH64_THREAD_STATE_COUNT)
+    memcpy (gregs, &state, sizeof (*gregs));
 }
 
 static inline void
 fetch_thread_fpregset (thread_t thread, prfpregset_t *fpregs)
 {
+  struct aarch64_float_state state;
   mach_msg_type_number_t count = AARCH64_FLOAT_STATE_COUNT;
-  _Static_assert (sizeof (prfpregset_t) == sizeof (struct aarch64_float_state),
+  _Static_assert (sizeof (*fpregs) <= sizeof (state)
+		  && offsetof (prfpregset_t, fpcr)
+		     == offsetof (struct aarch64_float_state, fpcr),
 		  "float state mismatch");
-  (void) thread_get_state (thread, AARCH64_FLOAT_STATE,
-			   (thread_state_t) fpregs, &count);
-  assert_backtrace (count == AARCH64_FLOAT_STATE_COUNT);
+  error_t err = thread_get_state (thread, AARCH64_FLOAT_STATE,
+				  (thread_state_t) &state, &count);
+  if (err == 0 && count == AARCH64_FLOAT_STATE_COUNT)
+    memcpy (fpregs, &state, sizeof (*fpregs));
 }
+
+#elif defined (RISCV64_THREAD_STATE)
+# define ELF_MACHINE EM_RISCV
+#elif defined (LOONGARCH64_THREAD_STATE)
+# define ELF_MACHINE EM_LOONGARCH
+#elif defined (MIPS64EL_THREAD_STATE)
+# define ELF_MACHINE EM_MIPS
 
 #else
 # warning "do not understand this machine flavor, no registers in dumps"
@@ -268,8 +281,12 @@ dump_core (task_t task, file_t file, off_t corelimit,
   size_t wrote;
 
   pid_t pid;
+#if defined (i386_THREAD_STATE) || defined (ALPHA_THREAD_STATE) \
+    || defined (AARCH64_THREAD_STATE)
   thread_t *threads;
-  mach_msg_type_number_t nthreads, i;
+  mach_msg_type_number_t nthreads;
+#endif
+  mach_msg_type_number_t i;
   off_t notestart;
 
   /* Helper macros for writing notes.  */
@@ -566,6 +583,8 @@ dump_core (task_t task, file_t file, off_t corelimit,
   if (err || (corelimit >= 0 && corelimit <= offset))
     return err;
 
+#if defined (i386_THREAD_STATE) || defined (ALPHA_THREAD_STATE) \
+    || defined (AARCH64_THREAD_STATE)
   /* Now examine all the threads in the task.
      For each thread we produce one or more notes.  */
   err = task_threads (task, &threads, &nthreads);
@@ -601,6 +620,7 @@ dump_core (task_t task, file_t file, off_t corelimit,
   munmap (threads, nthreads * sizeof *threads);
   if (err || (corelimit >= 0 && corelimit <= offset))
     return err;
+#endif
 
   /* Make an array of program headers and fill them in.
      The first one describes the note segment.  */

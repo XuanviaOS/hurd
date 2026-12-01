@@ -94,6 +94,14 @@ elf_machine_matches_host (ElfW(Half) e_machine)
     case CPU_TYPE_ARM64:
       CACHE (e_machine == EM_AARCH64);
 #endif
+#ifdef CPU_TYPE_RISCV64
+    case CPU_TYPE_RISCV64:
+      CACHE (e_machine == EM_RISCV);
+#endif
+#ifdef CPU_TYPE_LOONGARCH64
+    case CPU_TYPE_LOONGARCH64:
+      CACHE (e_machine == EM_LOONGARCH);
+#endif
 
     default:
       return EGRATUITOUS;	/* XXX */
