@@ -12,7 +12,11 @@ const char *const mach_cpu_types[] =
     [CPU_TYPE_NS32332] = "ns32332",
     [CPU_TYPE_NS32532] = "ns32532",
     [CPU_TYPE_I386] = "i386",
+#if defined (__mips__) && defined (__MIPSEL__) && __SIZEOF_POINTER__ == 8
+    [CPU_TYPE_MIPS] = "mips64el",
+#else
     [CPU_TYPE_MIPS] = "mips",
+#endif
     [CPU_TYPE_MC68030] = "mc68030",
     [CPU_TYPE_MC68040] = "mc68040",
     [CPU_TYPE_HPPA] = "hppa",
@@ -38,6 +42,12 @@ const char *const mach_cpu_types[] =
 #endif
 #ifdef CPU_TYPE_ARM64
     [CPU_TYPE_ARM64] = "aarch64",
+#endif
+#ifdef CPU_TYPE_RISCV64
+    [CPU_TYPE_RISCV64] = "riscv64",
+#endif
+#ifdef CPU_TYPE_LOONGARCH64
+    [CPU_TYPE_LOONGARCH64] = "loongarch64",
 #endif
   };
 

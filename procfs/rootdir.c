@@ -41,8 +41,7 @@
 #if defined (__x86_64__) || defined (__i486__) || defined (__i586__) || defined (__i686__)
 #include <cpuid.h>
 #elif defined (__aarch64__)
-#warning Aarch64 port of cpuinfo is untested
-#include <mach/machine/mach_aarch64.h>
+#include <mach/aarch64/mach_aarch64.h>
 #endif
 
 #include "mach_debug_U.h"
@@ -874,29 +873,28 @@ out:
 
 #if defined (__aarch64__)
 
-static char *cpu_features_1[] =
+static const char *const cpu_features_1[] =
   {
-    "fp", "asimd", "evtstrm", "aes", "pmul", "sha1", "sha2", "crc32",
+    "fp", "asimd", "evtstrm", "aes", "pmull", "sha1", "sha2", "crc32",
     "atomics", "fphp", "asimdhp", "cpuid", "asimdrdm", "jscvt", "fcma", "lrcpc",
     "dcpop", "sha3", "sm3", "sm4", "asimddp", "sha512", "sve", "asimdfhm",
     "dit", "uscat", "ilrcpc", "flagm", "ssbs", "sb", "paca", "pacg"
   };
 
-static char *cpu_features_2[] =
+static const char *const cpu_features_2[] =
   {
     "dcpodp", "sve2", "sveaes", "svepmull", "svebitperm", "svesha3", "svesm4", "flagm2",
     "frint", "svei8mm", "svef32mm", "svef64mm", "svebf16", "i8mm", "bf16", "dgh",
-    "rng", "bti", "mie", "ecv", "afp", "rpres", "mte3", "sme",
-    "sme_i16i64", "sme_f64f64", "sme_i8i32", "sme_f16f32", "sme_b16f32", "sme_f32f32", "sme_fa64", "wfxt",
-    "ebf16", "sve_ebf16", "cssc", "rprfm", "sve2p1", "sme2", "sme2p1", "sme_i15i32",
-    "sme_bi32i32", "sme_b16b16", "sme_f16f16", "mops", "hbc", "sve_b16b16", "lrcpc3", "lse123"
+    "rng", "bti", "mte", "ecv", "afp", "rpres", "mte3", "sme",
+    "sme_i16i64", "sme_f64f64", "sme_i8i32", "sme_f16f32", "sme_b16f32", "sme_f32f32", "sme_fa64", "wfxt"
   };
 
 static error_t
 cpuinfo_aarch64 (void *hook, char **contents, ssize_t *contents_len)
 {
   error_t err = 0;
-  hwcaps_t caps;
+  uint32_t caps[HWCAPS_COUNT] = { 0 };
+  mach_msg_type_number_t caps_count = HWCAPS_COUNT;
   uint64_t midr, revidr;
   int index;
   unsigned int implementer, variant, architecture, part_num, revision;
@@ -906,7 +904,8 @@ cpuinfo_aarch64 (void *hook, char **contents, ssize_t *contents_len)
   if (m == NULL)
     return errno;
 
-  err = aarch64_get_hwcaps (mach_host_self (), &caps, &midr, &revidr);
+  err = aarch64_get_hwcaps (ps_get_host (), caps, &caps_count,
+			   &midr, &revidr);
   if (err)
     goto out;
 
@@ -922,14 +921,14 @@ cpuinfo_aarch64 (void *hook, char **contents, ssize_t *contents_len)
     {
       if (cpu_features_1[index] == NULL)
         continue;
-      if (caps[0] & (1ul << index))
+      if (caps[0] & (UINT32_C (1) << index))
         fprintf (m, " %s", cpu_features_1[index]);
     }
   for (index = 0; index < (sizeof (cpu_features_2) / sizeof (char *)); index++)
     {
       if (cpu_features_2[index] == NULL)
         continue;
-      if (caps[1] & (1ul << index))
+      if (caps[1] & (UINT32_C (1) << index))
         fprintf (m, " %s", cpu_features_2[index]);
     }
   fprintf (m, "\n");
@@ -953,7 +952,27 @@ rootdir_gc_cpuinfo (void *hook, char **contents, ssize_t *contents_len)
 #elif defined (__aarch64__)
   return cpuinfo_aarch64 (hook, contents, contents_len);
 #else
-  return ENOTSUP;
+  struct host_basic_info info;
+  mach_msg_type_number_t count = HOST_BASIC_INFO_COUNT;
+  error_t err = host_info (ps_get_host (), HOST_BASIC_INFO,
+			   (host_info_t) &info, &count);
+  if (err)
+    return err;
+  if (count != HOST_BASIC_INFO_COUNT)
+    return EIO;
+
+  struct utsname uts;
+  if (uname (&uts) < 0)
+    return errno;
+
+  FILE *stream = open_memstream (contents, (size_t *) contents_len);
+  if (stream == NULL)
+    return errno;
+
+  for (int cpu = 0; cpu < info.avail_cpus; cpu++)
+    fprintf (stream, "processor\t: %d\narchitecture\t: %s\n\n",
+	     cpu, uts.machine);
+  return fclose (stream) == EOF ? errno : 0;
 #endif
 }
 
