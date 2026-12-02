@@ -20,7 +20,7 @@ makemode       = server
 
 PORTDIR = $(srcdir)/port
 
-SRCS           = main.c netfs_impl.c acpi.c \
+SRCS           = main.c netfs_impl.c acpi.c efi.c \
                  acpifs.c ncache.c options.c func_files.c acpi-ops.c \
                  acpiServer.c startup_notifyServer.c
 
@@ -28,7 +28,10 @@ MIGSRCS        =
 OBJS           = $(patsubst %.S,%.o,$(patsubst %.c,%.o, $(SRCS) $(MIGSRCS)))
 
 HURDLIBS= fshelp ports shouldbeinlibc netfs iohelp ihash machdev trivfs irqhelp
-LDLIBS = -lpthread $(libacpica_LIBS)
+LDLIBS = -lpthread $(filter-out -lacpica,$(libacpica_LIBS))
+acpi-LDFLAGS = -Wl,--wrap=acpi_os_get_root_pointer
+acpi-LDLIBS = -Wl,-Bstatic -lacpica -Wl,-Bdynamic
+acpi.static-LDLIBS = -lacpica
 
 target = acpi acpi.static
 
