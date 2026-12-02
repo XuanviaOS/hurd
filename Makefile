@@ -111,6 +111,17 @@ install-core: core
 	$(MAKE) $(addsuffix -install,$(core-lib-subdirs) $(core-prog-subdirs) config)
 	$(MAKE) -C daemons install-core
 
+.PHONY: install-console-root
+install-console-root: install-core pflocal
+	@test -n "$(HAVE_LIBCRYPT)" || { echo 'Console login requires libcrypt' >&2; exit 1; }
+	$(MAKE) -C libpipe install
+	$(MAKE) -C pflocal install
+	$(MAKE) -C utils login fsysopts
+	$(MAKE) -C trans magic null
+	mkdir -p $(DESTDIR)$(bindir)
+	$(INSTALL_PROGRAM) utils/login utils/fsysopts $(DESTDIR)$(bindir)/
+	$(INSTALL_PROGRAM) trans/magic trans/null $(DESTDIR)$(hurddir)/
+
 # Create a distribution tar file.
 
 git_describe := git describe --match '*release*'
