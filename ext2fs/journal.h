@@ -33,7 +33,7 @@
 
 #include "ext2fs.h"
 
-error_t ext3_replay_journal (struct store *store);
+error_t ext2fs_replay_journal (struct store *store);
 
 #ifndef JOURNAL_DEBUG
 #define JOURNAL_DEBUG 0		/* Set to enable (very chatty) debug messages. */

@@ -307,7 +307,7 @@ check_filesystem (int *filesystem_only)
   if (check_metadata && check_ext4_metadata ())
     return 1;
   if (check_replay)
-    puts ("Hurd ext3 journal replay passed");
+    printf ("Hurd %s journal replay passed\n", filesystem);
   printf ("Hurd root filesystem passed: %s (%s)\n", filesystem, mode);
   return 0;
 }

@@ -113,6 +113,23 @@ typedef struct JBD2_PACKED journal_block_tag_s
   uint32_t t_flags;		/* See flags below */
 } journal_block_tag_t;
 
+typedef struct JBD2_PACKED journal_block_tag3_s
+{
+  uint32_t t_blocknr;
+  uint32_t t_flags;
+  uint32_t t_blocknr_high;
+  uint32_t t_checksum;
+} journal_block_tag3_t;
+
+typedef struct JBD2_PACKED journal_commit_csum_s
+{
+  journal_header_t header;
+  uint8_t type;
+  uint8_t size;
+  uint8_t padding[2];
+  uint32_t checksum;
+} journal_commit_csum_t;
+
 /**
  * The Revoke Block header.
  * Followed by big-endian 32-bit block numbers (64-bit ones only with the

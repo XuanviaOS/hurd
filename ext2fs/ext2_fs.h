@@ -202,6 +202,28 @@ struct ext4_group_desc
 #define EXT4_EXTENTS_FL		0x00080000
 #define EXT2_RESERVED_FL		0x80000000 /* reserved for ext2 lib */
 
+#define EXT4_EXTENT_MAGIC 0xf30a
+#define EXT4_EXTENT_MAX_DEPTH 5
+
+struct ext4_extent_header
+{
+  uint16_t magic, entries, capacity, depth;
+  uint32_t generation;
+};
+
+struct ext4_extent_index
+{
+  uint32_t logical, child_low;
+  uint16_t child_high, unused;
+};
+
+struct ext4_extent_leaf
+{
+  uint32_t logical;
+  uint16_t length, physical_high;
+  uint32_t physical_low;
+};
+
 #define EXT2_FL_USER_VISIBLE		0x00001FFF /* User visible flags */
 #define EXT2_FL_USER_MODIFIABLE		0x000000FF /* User modifiable flags */
 

@@ -7,7 +7,8 @@ if [[ $# != 6 && $# != 7 ]]; then
   printf '%s\n' 'Profiles: ext2 ext2-large-device ext3 ext3-dirty ext3-replay' \
     '          ext3-no-flush ext3-unsupported-journal' \
     '          ext3-replay-invalid' \
-    '          ext4 ext4-default ext4-mixed' \
+    '          ext4 ext4-default ext4-mixed ext4-replay ext4-replay-invalid' \
+    '          ext4-replay-csum ext4-replay-csum-invalid ext4-replay-csum-64bit' \
     '          ext4-dirty ext4-unsupported-feature ext4-bad-super-checksum' \
     '          ext4-bad-group-checksum' >&2
   exit 2
@@ -97,6 +98,10 @@ fi
 filesystem=${profile%%-*}
 root_mode=writable
 reject=
+replay_success=no
+case "$profile" in
+  ext3-replay|ext4-replay|ext4-replay-csum|ext4-replay-csum-64bit) replay_success=yes ;;
+esac
 memory=1G
 features=none,ext_attr,resize_inode,dir_index,sparse_super,large_file
 case "$profile" in
@@ -125,6 +130,13 @@ case "$profile" in
   ext4)
     root_mode=readonly
     features+=,has_journal,extent ;;
+  ext4-replay|ext4-replay-invalid|ext4-replay-csum|ext4-replay-csum-invalid|ext4-replay-csum-64bit)
+    if [[ $root_device == initrd ]]; then
+      printf '%s requires a flush-capable VirtIO root\n' "$profile" >&2
+      exit 2
+    fi
+    root_mode=readonly
+    features+=,has_journal,extent ;;
   ext4-unsupported-feature) features=extent,64bit,metadata_csum,inline_data ;;
   ext4-mixed)
     root_mode=readonly
@@ -135,7 +147,8 @@ case "$profile" in
   *) printf 'Unsupported boot test profile: %s\n' "$profile" >&2; exit 2 ;;
 esac
 case "$profile" in
-  ext3-replay-invalid) reject='ext3 journal replay refused: Invalid argument' ;;
+  ext3-replay-invalid|ext4-replay-invalid) reject='journal replay refused: Invalid argument' ;;
+  ext4-replay-csum-invalid) reject='journal replay refused: Bad message' ;;
   ext4-unsupported-feature) reject='unsupported features (compat' ;;
   ext4-dirty) reject='extent filesystem needs recovery' ;;
   ext4-bad-super-checksum) reject='ext4 superblock checksum mismatch' ;;
@@ -225,7 +238,7 @@ if [[ $profile == ext4-default ]]; then
     printf '\0'
   } > "$workdir/block-xattr"
 fi
-if [[ $profile == ext3-replay ]]; then
+if [[ $replay_success == yes ]]; then
   printf ' journal-replay' >> "$root/etc/boot-core-filesystem"
 fi
 if [[ $profile == ext4-mixed ]]; then
@@ -301,17 +314,63 @@ fi
 case "$profile" in
   ext4|ext4-default|ext4-bad-super-checksum|ext4-bad-group-checksum)
     debugfs -w -R 'fallocate /etc/boot-core-sparse 1 1' "$modules/$image" ;;
-  ext3-dirty|ext3-replay|ext3-replay-invalid|ext4-dirty)
+  ext3-dirty|ext3-replay*|ext4-dirty|ext4-replay*)
     target_block=$(debugfs -R 'bmap /etc/boot-core-sparse 0' "$modules/$image" 2>/dev/null)
     [[ $target_block =~ ^[1-9][0-9]*$ ]]
     truncate -s 4096 "$workdir/journal-payload"
     printf 'replayed block\n' |
       dd of="$workdir/journal-payload" conv=notrunc status=none
+    if [[ $profile == ext4-replay-csum* ]]; then
+      journal_block=$(debugfs -R 'bmap <8> 0' "$modules/$image" 2>/dev/null)
+      [[ $journal_block =~ ^[1-9][0-9]*$ ]]
+      python3 - "$modules/$image" "$journal_block" "$profile" <<'PY'
+import struct
+import sys
+
+offset = int(sys.argv[2]) * 4096
+with open(sys.argv[1], "r+b") as image:
+    image.seek(offset)
+    header = bytearray(image.read(1024))
+    magic, kind = struct.unpack_from(">II", header)
+    block_size, _, _, _, start, _, compat, incompat = struct.unpack_from(
+        ">8I", header, 12
+    )
+    if (magic, kind, block_size, start, compat) != (0xC03B3998, 4, 4096, 0, 0) or (
+        incompat & ~1
+    ):
+        raise SystemExit("Expected an empty, unchecksummed internal journal")
+    features = 0x13 if sys.argv[3] == "ext4-replay-csum-64bit" else 0x10
+    struct.pack_into(">I", header, 40, incompat | features)
+    header[80] = 4
+    struct.pack_into(">I", header, 0xFC, 0)
+    crc = 0xFFFFFFFF
+    for byte in header:
+        crc ^= byte
+        for bit in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    struct.pack_into(">I", header, 0xFC, crc)
+    image.seek(offset)
+    image.write(header)
+PY
+    fi
+    if [[ $profile == ext4-replay-csum-64bit ]]; then
+      revoked_block=$(debugfs -R 'bmap /etc/boot-core-sparse 2' "$modules/$image" 2>/dev/null)
+      [[ $revoked_block =~ ^[1-9][0-9]*$ && $revoked_block != "$target_block" ]]
+      dd if="$modules/$image" of="$workdir/revoked-original.bin" bs=4096 \
+        skip="$revoked_block" count=1 status=none
+      ! cmp -s "$workdir/revoked-original.bin" "$workdir/journal-payload" || exit 1
+    fi
     (
       cd "$workdir"
       {
-        printf 'journal_open\njournal_write -b %s journal-payload\n' "$target_block"
-        if [[ $profile == ext3-replay-invalid ]]; then
+        printf 'journal_open\n'
+        if [[ $profile == ext4-replay-csum-64bit ]]; then
+          printf 'journal_write -b %s journal-payload\n' "$revoked_block"
+          printf 'journal_write -b %s -r %s journal-payload\n' "$target_block" "$revoked_block"
+        else
+          printf 'journal_write -b %s journal-payload\n' "$target_block"
+        fi
+        if [[ $profile == ext3-replay-invalid || $profile == ext4-replay-csum-invalid ]]; then
           printf 'journal_write -b %s journal-payload\n' "$target_block"
         fi
         printf 'journal_close\n'
@@ -319,6 +378,10 @@ case "$profile" in
       debugfs -R logdump "modules/$image"
     ) > "$workdir/journal-fixture.log" 2>&1
     grep -Fq 'commit block' "$workdir/journal-fixture.log"
+    if [[ $profile == ext4-replay* ]]; then
+      debugfs -R 'stat <8>' "$modules/$image" > "$workdir/journal-inode.log" 2>&1
+      grep -Fxq 'EXTENTS:' "$workdir/journal-inode.log"
+    fi
     if [[ $profile == ext3-replay-invalid ]]; then
       [[ $(grep -Fc 'commit block' "$workdir/journal-fixture.log") == 2 ]]
       descriptor=$(awk '/\(descriptor block\)/ && ++count == 2 { print $NF }' \
@@ -362,7 +425,7 @@ fi
   debugfs -R 'extents /etc/boot-core-sparse' "$modules/$image"
 } > "$workdir/filesystem.log" 2>&1
 case "$profile" in
-  ext3-dirty|ext3-replay|ext3-replay-invalid|ext4-dirty)
+  ext3-dirty|ext3-replay*|ext4-dirty|ext4-replay*)
     grep -Eq '^Filesystem features:.*[[:space:]]needs_recovery([[:space:]]|$)' \
       "$workdir/filesystem.log" ;;
   ext4-default|ext4-bad-super-checksum|ext4-bad-group-checksum)
@@ -374,6 +437,15 @@ case "$profile" in
     grep -Fq '(ETB0)' "$workdir/filesystem.log"
     grep -Eq 'Uninit|uninit' "$workdir/filesystem.log" ;;
 esac
+if [[ $profile == ext4-replay-csum* ]]; then
+  grep -Eq '^Journal features:.*[[:space:]]journal_checksum_v3([[:space:]]|$)' \
+    "$workdir/filesystem.log"
+fi
+if [[ $profile == ext4-replay-csum-64bit ]]; then
+  grep -Eq '^Journal features:.*[[:space:]]journal_64bit([[:space:]]|$)' \
+    "$workdir/filesystem.log"
+  grep -Fq '(revoke table)' "$workdir/journal-fixture.log"
+fi
 checksum_offset=
 case "$profile" in
   ext4-bad-super-checksum) checksum_offset=$((1024 + 0x3fc)) ;;
@@ -383,6 +455,22 @@ if [[ -n $checksum_offset ]]; then
   checksum_byte=$(od -An -tu1 -N1 -j "$checksum_offset" "$modules/$image")
   printf '%b' "\\$(printf '%03o' "$((checksum_byte ^ 1))")" |
     dd of="$modules/$image" bs=1 seek="$checksum_offset" conv=notrunc status=none
+fi
+if [[ $profile == ext4-replay-invalid ]]; then
+  journal_inode=$(debugfs -R 'imap <8>' "$modules/$image" 2>/dev/null)
+  [[ $journal_inode =~ block[[:space:]]+([0-9]+),[[:space:]]+offset[[:space:]]+(0x[[:xdigit:]]+)$ ]]
+  printf '\000\000' | dd of="$modules/$image" bs=1 \
+    seek="$((BASH_REMATCH[1] * 4096 + BASH_REMATCH[2] + 40))" conv=notrunc status=none
+fi
+if [[ $profile == ext4-replay-csum-invalid ]]; then
+  [[ $(grep -Fc 'commit block' "$workdir/journal-fixture.log") == 2 ]]
+  descriptor=$(awk '/\(descriptor block\)/ && ++count == 1 { print $NF }' \
+    "$workdir/journal-fixture.log")
+  [[ $descriptor == 1 ]]
+  journal_block=$(debugfs -R "bmap <8> $((descriptor + 1))" "$modules/$image" 2>/dev/null)
+  [[ $journal_block =~ ^[1-9][0-9]*$ ]]
+  printf '\377' | dd of="$modules/$image" bs=1 seek="$((journal_block * 4096 + 128))" \
+    conv=notrunc status=none
 fi
 
 {
@@ -397,7 +485,7 @@ fi
   fi
   printf '/lib/%s %s\n' "$loader" '/hurd/exec $(exec-task=task-create)'
   replay_option=
-  if [[ $profile == ext3-replay || $profile == ext3-replay-invalid ]]; then
+  if [[ $profile == ext3-replay* || $profile == ext4-replay* ]]; then
     replay_option=' --replay-journal'
   fi
   printf '/hurd/ext2fs.static --multiboot-command-line=${kernel-command-line} --host-priv-port=${host-port} --device-master-port=${device-port} --exec-server-task=${exec-task} --kernel-task=${kernel-task}%s -T typed device:%s $(task-create) $(task-resume)\n' "$replay_option" "$root_name"
@@ -546,7 +634,7 @@ else
     fi
     slice_guard_digest=$(slice_guard)
   fi
-  if [[ $root_mode == readonly || -n $reject ]]; then
+  if [[ $root_mode == readonly && $replay_success == no || -n $reject ]]; then
     disk_digest=$(sha256sum < "$disk_image")
   fi
 fi
@@ -625,8 +713,8 @@ fi
 if [[ $profile == ext4-mixed ]]; then
   required+=('Hurd ext4 mixed mapping passed')
 fi
-if [[ $profile == ext3-replay ]]; then
-  required+=('Hurd ext3 journal replay passed')
+if [[ $replay_success == yes ]]; then
+  required+=("Hurd $filesystem journal replay passed")
 fi
 if [[ $checks == full ]]; then
   required+=('Hurd fork and waitpid passed' 'Hurd exec passed' 'Hurd signal handling passed')
@@ -706,15 +794,19 @@ if [[ $result == 0 && $root_device != initrd ]]; then
       exit 1
     fi
   fi
-  if [[ $profile == ext3-replay ]]; then
+  if [[ $replay_success == yes ]]; then
     debugfs -R 'cat /etc/boot-core-sparse' "$modules/$image" \
       > "$workdir/replayed.bin" 2> "$workdir/replayed.log"
     if ! cmp -n 4096 "$workdir/journal-payload" "$workdir/replayed.bin"; then
       printf 'Replayed journal data did not persist\n' >&2
       exit 1
     fi
+    if [[ $profile == ext4-replay-csum-64bit ]]; then
+      dd if="$workdir/replayed.bin" bs=4096 skip=2 count=1 status=none |
+        cmp "$workdir/revoked-original.bin" -
+    fi
   fi
-  if [[ $profile == ext3 || $profile == ext3-replay ]]; then
+  if [[ $profile == ext3 || $replay_success == yes ]]; then
     dumpe2fs -h "$modules/$image" > "$workdir/superblock.log" 2>&1
     if grep -Eq '^Filesystem features:.*[[:space:]]needs_recovery([[:space:]]|$)' \
       "$workdir/superblock.log"; then

@@ -42,6 +42,26 @@ The initrd root keeps the scratch disks separate from filesystem tests and lets
 the probe identify them by geometry and distinct seed data, not enumeration
 order. No network backend is used by the device suite.
 
+### Journal recovery
+
+On AArch64, run the recovery profiles against a flush-capable VirtIO disk:
+
+```sh
+for profile in ext3-replay ext4-replay ext4-replay-invalid \
+               ext4-replay-csum ext4-replay-csum-invalid ext4-replay-csum-64bit; do
+    HURD_BOOT_ROOT=virtio HURD_BOOT_CHECKS=filesystem \
+        bash "$src/fstests/boot-core.sh" aarch64 "$kernel" "$stage" \
+        "$sysroot" "$out/boot-core" "$out/recovery" "$profile" || exit
+done
+```
+
+The success profiles verify persisted data, a cleared recovery flag and a clean
+`e2fsck -fn`. The invalid profiles require refusal without changing the image.
+The 64-bit journal profile uses CRC32C v3 and proves that a wide revoke record
+suppresses an older block write. The filesystem itself still uses 32-bit block
+numbers. This is opt-in recovery of supported internal journals; it does not
+enable ext4 writes after recovery or replay of default `metadata_csum` images.
+
 ### Strict SMP
 
 On any of the four architectures, use an SMP kernel with Mach
@@ -160,6 +180,6 @@ The current UART and block paths are polled. This matrix does not validate
 UART or block interrupts, per-CPU timer delivery, interrupt routing, MSI/MSI-X,
 or general PCI enumeration by `pci-arbiter`. It does not exercise networking
 (`rumpnet`, `pfinet`, or `lwip`), other storage controllers (`rumpdisk`, AHCI,
-NVMe or SCSI), USB, input, graphics, audio, or physical devices. Passing ext4
-here means a supported clean filesystem can be read, not that ext4 writes or
-journal recovery are supported.
+NVMe or SCSI), USB, input, graphics, audio, or physical devices. Passing the
+`ext4-default` profile means a supported clean filesystem can be read, not that
+it can be written or recovered.

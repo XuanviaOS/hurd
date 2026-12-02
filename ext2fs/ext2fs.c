@@ -216,7 +216,7 @@ diskfs_append_args (char **argz, size_t *argz_len)
 static const struct argp_option replay_options[] =
 {
   {"replay-journal", REPLAY_JOURNAL, 0, 0,
-   "Replay a supported ext3 journal at startup (requires exclusive store access)"},
+   "Replay a supported ext3/ext4 journal at startup (requires exclusive store access)"},
   {0}
 };
 
@@ -350,9 +350,9 @@ main (int argc, char **argv)
 
   if (replay_journal)
     {
-      err = ext3_replay_journal (store);
+      err = ext2fs_replay_journal (store);
       if (err)
-	ext2_panic ("ext3 journal replay refused: %s", strerror (err));
+	ext2_panic ("journal replay refused: %s", strerror (err));
     }
 
   /* Map the entire disk. */

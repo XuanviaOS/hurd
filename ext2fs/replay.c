@@ -1,6 +1,7 @@
 #include <endian.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,7 @@ struct replay_record
   uint32_t target;
   uint32_t data_block;
   uint32_t transaction;
+  uint32_t checksum;
   int escaped;
 };
 
@@ -52,6 +54,9 @@ struct replay_state
   uint32_t cursor;
   uint32_t remaining;
   uint32_t sequence;
+  bool checksummed;
+  bool wide_blocks;
+  uint32_t checksum_seed;
   size_t commits;
   struct replay_record *records;
   size_t count;
@@ -111,7 +116,8 @@ read_filesystem (struct replay_state *state)
 	  && super->s_creator_os != htole32 (EXT2_OS_HURD))
       || !(compat & EXT3_FEATURE_COMPAT_HAS_JOURNAL)
       || (compat & ~EXT2_FEATURE_COMPAT_SUPP)
-      || (incompat & ~(EXT2_FEATURE_INCOMPAT_FILETYPE | recovery))
+      || (incompat & ~(EXT2_FEATURE_INCOMPAT_FILETYPE | recovery
+		       | EXT4_FEATURE_INCOMPAT_EXTENTS))
       || (le32toh (super->s_feature_ro_compat) & ~EXT2_FEATURE_RO_COMPAT_SUPP)
       || super->s_journal_inum != htole32 (EXT2_JOURNAL_INO)
       || super->s_journal_dev || super->s_block_group_nr
@@ -220,7 +226,7 @@ compare_blocks (const void *left, const void *right)
 }
 
 static error_t
-map_journal_branch (struct replay_state *state, uint32_t block, unsigned int level)
+protect_journal_block (struct replay_state *state, uint32_t block)
 {
   if (block <= state->first || block >= state->blocks
       || state->protected_count >= 2 * state->journal_blocks)
@@ -240,6 +246,15 @@ map_journal_branch (struct replay_state *state, uint32_t block, unsigned int lev
     return EINVAL;
 
   state->protected[state->protected_count++] = block;
+  return 0;
+}
+
+static error_t
+map_journal_branch (struct replay_state *state, uint32_t block, unsigned int level)
+{
+  error_t err = protect_journal_block (state, block);
+  if (err)
+    return err;
   if (level == 0)
     {
       state->map[state->mapped++] = block;
@@ -258,6 +273,92 @@ map_journal_branch (struct replay_state *state, uint32_t block, unsigned int lev
 	return err;
     }
   return 0;
+}
+
+static error_t
+map_journal_extents (struct replay_state *state, const void *node, size_t size,
+		     unsigned int depth, uint32_t end)
+{
+  struct ext4_extent_header header;
+  memcpy (&header, node, sizeof header);
+  const unsigned int count = le16toh (header.entries);
+  const unsigned int capacity = le16toh (header.capacity);
+  if (le16toh (header.magic) != EXT4_EXTENT_MAGIC
+      || le16toh (header.depth) != depth || depth > EXT4_EXTENT_MAX_DEPTH
+      || !count || count > capacity
+      || capacity > (size - sizeof header) / sizeof (struct ext4_extent_leaf))
+    return EINVAL;
+
+  const unsigned char *entry = (const unsigned char *) node + sizeof header;
+  for (unsigned int index = 0; index < count; index++)
+    {
+      if (depth)
+	{
+	  struct ext4_extent_index branch;
+	  memcpy (&branch, entry, sizeof branch);
+	  entry += sizeof branch;
+	  uint32_t limit = end;
+	  if (index + 1 < count)
+	    {
+	      memcpy (&limit, entry, sizeof limit);
+	      limit = le32toh (limit);
+	    }
+	  if (le32toh (branch.logical) != state->mapped
+	      || limit <= state->mapped || limit > end || branch.child_high)
+	    return EINVAL;
+	  const uint32_t block = le32toh (branch.child_low);
+	  error_t err = protect_journal_block (state, block);
+	  if (err)
+	    return err;
+	  unsigned char child[REPLAY_MAX_BLOCK_SIZE];
+	  err = read_block (state, block, child);
+	  if (!err)
+	    err = map_journal_extents (state, child, state->block_size, depth - 1,
+			       limit);
+	  if (err)
+	    return err;
+	}
+      else
+	{
+	  struct ext4_extent_leaf extent;
+	  memcpy (&extent, entry, sizeof extent);
+	  entry += sizeof extent;
+	  const unsigned int length = le16toh (extent.length);
+	  const uint32_t first = le32toh (extent.physical_low);
+	  if (le32toh (extent.logical) != state->mapped || extent.physical_high
+	      || !length || length > 32768 || length > end - state->mapped
+	      || first >= state->blocks || length > state->blocks - first)
+	    return EINVAL;
+	  for (unsigned int offset = 0; offset < length; offset++)
+	    {
+	      error_t err = map_journal_branch (state, first + offset, 0);
+	      if (err)
+		return err;
+	    }
+	}
+    }
+  return state->mapped == end ? 0 : EINVAL;
+}
+
+static error_t
+verify_log_checksum (const struct replay_state *state, const void *data,
+		     size_t offset)
+{
+  if (!state->checksummed)
+    return 0;
+  uint32_t checksum;
+  memcpy (&checksum, (const unsigned char *) data + offset, sizeof checksum);
+  return be32toh (checksum) == ext4_crc32c_zero (state->checksum_seed,
+					       data, state->block_size,
+					       offset, sizeof checksum) ? 0 : EBADMSG;
+}
+
+static uint32_t
+journal_super_checksum (const journal_superblock_t *journal)
+{
+  return htobe32 (ext4_crc32c_zero (UINT32_MAX, journal, sizeof *journal,
+				  offsetof (journal_superblock_t, s_checksum),
+				  sizeof journal->s_checksum));
 }
 
 static error_t
@@ -286,8 +387,11 @@ read_journal (struct replay_state *state)
   struct ext2_inode inode;
   memcpy (&inode, state->inode_block + state->journal_inode_offset, sizeof inode);
   const uint32_t size = le32toh (inode.i_size);
+  const uint32_t flags = le32toh (inode.i_flags);
   if (!S_ISREG (le16toh (inode.i_mode)) || !inode.i_links_count || inode.i_dtime
-      || inode.i_dir_acl || inode.i_flags || size % state->block_size)
+      || inode.i_dir_acl || (flags & ~EXT4_EXTENTS_FL) || size % state->block_size
+      || (flags && !(le32toh (state->super.s_feature_incompat)
+		     & EXT4_FEATURE_INCOMPAT_EXTENTS)))
     return EINVAL;
   state->journal_blocks = size / state->block_size;
   if (state->journal_blocks < 3 || state->journal_blocks > REPLAY_MAX_JOURNAL_BLOCKS)
@@ -297,14 +401,24 @@ read_journal (struct replay_state *state)
   state->protected = calloc (2 * state->journal_blocks, sizeof *state->protected);
   if (!state->map || !state->protected)
     return ENOMEM;
-  for (unsigned int index = 0; index < EXT2_N_BLOCKS
-       && state->mapped < state->journal_blocks; index++)
+  if (flags & EXT4_EXTENTS_FL)
     {
-      unsigned int level = index < EXT2_IND_BLOCK ? 0 : index - EXT2_IND_BLOCK + 1;
-      err = map_journal_branch (state, le32toh (inode.i_block[index]), level);
+      struct ext4_extent_header header;
+      memcpy (&header, inode.i_block, sizeof header);
+      err = map_journal_extents (state, inode.i_block, sizeof inode.i_block,
+				 le16toh (header.depth), state->journal_blocks);
       if (err)
 	return err;
     }
+  else
+    for (unsigned int index = 0; index < EXT2_N_BLOCKS
+	 && state->mapped < state->journal_blocks; index++)
+      {
+	unsigned int level = index < EXT2_IND_BLOCK ? 0 : index - EXT2_IND_BLOCK + 1;
+	err = map_journal_branch (state, le32toh (inode.i_block[index]), level);
+	if (err)
+	  return err;
+      }
   if (state->mapped != state->journal_blocks)
     return EINVAL;
   qsort (state->protected, state->protected_count, sizeof *state->protected,
@@ -317,17 +431,34 @@ read_journal (struct replay_state *state)
   if (err)
     return err;
   const journal_superblock_t *journal = &state->journal.header;
+  const uint32_t supported = JBD2_FEATURE_INCOMPAT_REVOKE
+    | JBD2_FEATURE_INCOMPAT_64BIT | JBD2_FEATURE_INCOMPAT_CSUM_V3;
+  const uint32_t incompat = be32toh (journal->s_feature_incompat);
   if (be32toh (journal->s_header[0]) != JBD2_MAGIC_NUMBER
       || be32toh (journal->s_header[1]) != JBD2_SUPERBLOCK_V2
       || be32toh (journal->s_blocksize) != state->block_size
       || be32toh (journal->s_maxlen) != state->journal_blocks
       || be32toh (journal->s_nr_users) != 1 || journal->s_dynsuper
       || journal->s_errno || journal->s_feature_compat || journal->s_feature_ro_compat
-      || (be32toh (journal->s_feature_incompat) & ~JBD2_FEATURE_INCOMPAT_REVOKE)
+      || journal->s_num_fc_blks || (incompat & ~supported)
       || memcmp (journal->s_uuid, state->super.s_uuid, sizeof journal->s_uuid)
       || (memcmp (state->super.s_journal_uuid, zero_uuid, sizeof zero_uuid)
 	  && memcmp (state->super.s_journal_uuid, journal->s_uuid, sizeof zero_uuid)))
     return EOPNOTSUPP;
+
+  state->checksummed = (incompat & JBD2_FEATURE_INCOMPAT_CSUM_V3) != 0;
+  state->wide_blocks = (incompat & JBD2_FEATURE_INCOMPAT_64BIT) != 0;
+  if (state->wide_blocks && !state->checksummed)
+    return EOPNOTSUPP;
+  if (state->checksummed)
+    {
+      if (journal->s_checksum_type != JBD2_CRC32C_CHKSUM)
+	return EOPNOTSUPP;
+      if (journal->s_checksum != journal_super_checksum (journal))
+	return EBADMSG;
+      state->checksum_seed = ext4_crc32c (UINT32_MAX, journal->s_uuid,
+					 sizeof journal->s_uuid);
+    }
 
   const uint32_t first = be32toh (journal->s_first);
   state->cursor = be32toh (journal->s_start);
@@ -350,12 +481,14 @@ next_log_block (struct replay_state *state)
 }
 
 static error_t
-record_target (struct replay_state *state, uint32_t target, uint32_t data_block,
-	       int escaped)
+record_target (struct replay_state *state, uint64_t target, uint32_t data_block,
+	       uint32_t checksum, int escaped)
 {
-  if (target < state->first || target >= state->blocks
-      || bsearch (&target, state->protected, state->protected_count,
-		  sizeof *state->protected, compare_blocks))
+  if (target < state->first || target >= state->blocks)
+    return EINVAL;
+  const uint32_t block = target;
+  if (bsearch (&block, state->protected, state->protected_count,
+	       sizeof *state->protected, compare_blocks))
     return EINVAL;
   if (state->count == state->capacity)
     {
@@ -370,7 +503,7 @@ record_target (struct replay_state *state, uint32_t target, uint32_t data_block,
       state->capacity = capacity;
     }
   state->records[state->count++] = (struct replay_record) {
-    target, data_block, state->commits, escaped
+    block, data_block, state->commits, checksum, escaped
   };
   return 0;
 }
@@ -380,18 +513,24 @@ scan_descriptor (struct replay_state *state, const unsigned char *data)
 {
   static const unsigned char zero_uuid[16];
   size_t offset = sizeof (journal_header_t);
-  while (offset + sizeof (journal_block_tag_t) <= state->block_size)
+  const size_t tag_size = state->checksummed ? sizeof (journal_block_tag3_t)
+    : sizeof (journal_block_tag_t);
+  const size_t limit = state->block_size - (state->checksummed ? sizeof (uint32_t) : 0);
+  error_t err = verify_log_checksum (state, data, limit);
+  if (err)
+    return err;
+  while (offset + tag_size <= limit)
     {
-      journal_block_tag_t tag;
-      memcpy (&tag, data + offset, sizeof tag);
-      offset += sizeof tag;
+      journal_block_tag3_t tag = { 0 };
+      memcpy (&tag, data + offset, tag_size);
+      offset += tag_size;
       const uint32_t flags = be32toh (tag.t_flags);
       if (flags & ~(JBD2_FLAG_ESCAPE | JBD2_FLAG_SAME_UUID | JBD2_FLAG_LAST_TAG))
 	return EOPNOTSUPP;
       if (!(flags & JBD2_FLAG_SAME_UUID))
 	{
 	  size_t length = sizeof state->journal.header.s_uuid;
-	  if (offset + length > state->block_size
+	  if (offset + length > limit
 	      || (memcmp (data + offset, state->journal.header.s_uuid, length)
 		  && memcmp (data + offset, zero_uuid, length)))
 	    return EINVAL;
@@ -399,8 +538,11 @@ scan_descriptor (struct replay_state *state, const unsigned char *data)
 	}
       if (!state->remaining)
 	return EINVAL;
-      error_t err = record_target (state, be32toh (tag.t_blocknr),
-				   next_log_block (state), flags & JBD2_FLAG_ESCAPE);
+      uint64_t target = be32toh (tag.t_blocknr);
+      if (state->wide_blocks)
+	target |= (uint64_t) be32toh (tag.t_blocknr_high) << 32;
+      err = record_target (state, target, next_log_block (state),
+			   be32toh (tag.t_checksum), flags & JBD2_FLAG_ESCAPE);
       if (err || (flags & JBD2_FLAG_LAST_TAG))
 	return err;
     }
@@ -413,18 +555,49 @@ scan_revoke (struct replay_state *state, const unsigned char *data)
   journal_revoke_header_t header;
   memcpy (&header, data, sizeof header);
   const uint32_t count = be32toh (header.r_count);
+  const size_t record_size = state->wide_blocks ? sizeof (uint64_t) : sizeof (uint32_t);
+  const size_t limit = state->block_size - (state->checksummed ? sizeof (uint32_t) : 0);
+  error_t err = verify_log_checksum (state, data, limit);
+  if (err)
+    return err;
   if (!(be32toh (state->journal.header.s_feature_incompat) & JBD2_FEATURE_INCOMPAT_REVOKE)
-      || count < sizeof header || count > state->block_size
-      || (count - sizeof header) % sizeof (uint32_t))
+      || count < sizeof header || count > limit
+      || (count - sizeof header) % record_size)
     return EINVAL;
 
-  for (size_t offset = sizeof header; offset < count; offset += sizeof (uint32_t))
+  for (size_t offset = sizeof header; offset < count; offset += record_size)
     {
-      uint32_t target;
-      memcpy (&target, data + offset, sizeof target);
-      error_t err = record_target (state, be32toh (target), 0, 0);
+      uint32_t words[2];
+      memcpy (words, data + offset, record_size);
+      uint64_t target = be32toh (words[0]);
+      if (state->wide_blocks)
+	target = (target << 32) | be32toh (words[1]);
+      err = record_target (state, target, 0, 0, 0);
       if (err)
 	return err;
+    }
+  return 0;
+}
+
+static error_t
+verify_payloads (struct replay_state *state, size_t first)
+{
+  if (!state->checksummed)
+    return 0;
+  unsigned char data[REPLAY_MAX_BLOCK_SIZE];
+  const uint32_t sequence = htobe32 (state->sequence);
+  const uint32_t seed = ext4_crc32c (state->checksum_seed, &sequence,
+				   sizeof sequence);
+  for (size_t index = first; index < state->count; index++)
+    {
+      const struct replay_record *record = &state->records[index];
+      if (!record->data_block)
+	continue;
+      error_t err = read_block (state, state->map[record->data_block], data);
+      if (err)
+	return err;
+      if (record->checksum != ext4_crc32c (seed, data, state->block_size))
+	return EBADMSG;
     }
   return 0;
 }
@@ -457,6 +630,12 @@ scan_journal (struct replay_state *state)
 	  err = scan_revoke (state, data);
 	  break;
 	case JBD2_COMMIT_BLOCK:
+	  err = verify_log_checksum (state, data,
+				     offsetof (journal_commit_csum_t, checksum));
+	  if (!err)
+	    err = verify_payloads (state, committed);
+	  if (err)
+	    return err;
 	  committed = state->count;
 	  state->commits++;
 	  state->sequence++;
@@ -649,6 +828,8 @@ apply_replay (struct replay_state *state)
 	return err;
       state->journal.header.s_start = 0;
       state->journal.header.s_sequence = htobe32 (state->sequence + 1);
+      if (state->checksummed)
+	state->journal.header.s_checksum = journal_super_checksum (&state->journal.header);
       err = write_exact (store, (uint64_t) state->map[0] * state->block_size,
 			 state->journal.bytes, store->block_size);
       if (err)
@@ -673,7 +854,7 @@ apply_replay (struct replay_state *state)
 }
 
 error_t
-ext3_replay_journal (struct store *store)
+ext2fs_replay_journal (struct store *store)
 {
   if ((store->block_size != 512 && store->block_size != SBLOCK_SIZE)
       || store->size < (store_offset_t) (SBLOCK_OFFS + SBLOCK_SIZE)
@@ -707,7 +888,7 @@ ext3_replay_journal (struct store *store)
 	  if (!err)
 	    err = apply_replay (state);
 	  if (!err)
-	    fprintf (stderr, "ext2fs: ext3 journal replay complete (%zu transactions, %zu blocks)\n",
+	    fprintf (stderr, "ext2fs: journal replay complete (%zu transactions, %zu blocks)\n",
 		     state->commits, state->count);
 	}
     }

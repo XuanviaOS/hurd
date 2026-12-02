@@ -281,25 +281,6 @@ block_getblk (struct node *node, block_t block, int nr, int create, int zero,
   return 0;
 }
 
-struct ext4_extent_header
-{
-  uint16_t magic, entries, capacity, depth;
-  uint32_t generation;
-};
-
-struct ext4_extent_index
-{
-  uint32_t logical, child_low;
-  uint16_t child_high, unused;
-};
-
-struct ext4_extent_leaf
-{
-  uint32_t logical;
-  uint16_t length, physical_high;
-  uint32_t physical_low;
-};
-
 static int
 file_blocks_valid (uint64_t start, unsigned int length)
 {
@@ -350,7 +331,7 @@ extent_lookup (struct node *node, block_t logical, block_t *disk_block)
 
   memcpy (&header, tree, sizeof (header));
   int depth = le16toh (header.depth);
-  if (depth > 5)
+  if (depth > EXT4_EXTENT_MAX_DEPTH)
     return EIO;
 
   for (;;)
@@ -358,7 +339,7 @@ extent_lookup (struct node *node, block_t logical, block_t *disk_block)
       memcpy (&header, tree, sizeof (header));
       unsigned int count = le16toh (header.entries);
       unsigned int capacity = le16toh (header.capacity);
-      if (le16toh (header.magic) != 0xf30a
+      if (le16toh (header.magic) != EXT4_EXTENT_MAGIC
 	  || le16toh (header.depth) != depth || count > capacity
 	  || capacity > (size - sizeof (header)) / sizeof (struct ext4_extent_leaf))
 	break;
