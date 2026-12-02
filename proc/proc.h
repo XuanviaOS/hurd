@@ -95,6 +95,7 @@ struct proc
   unsigned int p_dead:1;	/* process is dead */
   unsigned int p_important:1;	/* has called proc_mark_important */
   unsigned int p_continued:1;	/* has called proc_mark_cont */
+  unsigned int p_sigchld_details:1;
 };
 
 typedef struct proc *pstruct_t;
@@ -215,6 +216,8 @@ void complete_exit (struct proc *);
 void initialize_version_info (void);
 
 void send_signal (mach_port_t, int, int, mach_port_t);
+void send_sigchld (struct proc *, int, int);
+void notify_child_exit (struct proc *);
 
 
 #endif

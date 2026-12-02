@@ -200,3 +200,13 @@ routine msg_describe_ports (
 	refport: mach_port_t;
 	names: mach_port_name_array_t;
 	out descriptions: data_t);
+
+/* Post a SIGCHLD notification with the child PID and decoded wait status.
+   The receiver must have registered with proc_setmsgport_with_sigchld.  */
+simpleroutine msg_sig_post_chld (
+	process: mach_port_t;
+	signal: int;
+	sigcode: natural_t;
+	refport: mach_port_t;
+	child: pid_t;
+	status: int);

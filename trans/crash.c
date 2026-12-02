@@ -481,6 +481,13 @@ S_msg_sig_post (mach_port_t port,
 }
 
 kern_return_t
+S_msg_sig_post_chld (mach_port_t port, int signo, natural_t sigcode,
+		     mach_port_t refport, pid_t child, int status)
+{
+  return EOPNOTSUPP;
+}
+
+kern_return_t
 S_msg_sig_post_untraced (mach_port_t port,
 			 mach_port_t reply_port,
 			 mach_msg_type_name_t reply_type,

@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <hurd/hurd_types.h>
 #include <mach/message.h>
+#include <signal.h>
 #include <string.h>
 #include <assert-backtrace.h>
 #include <stdio.h>
@@ -27,6 +28,7 @@
 
 /* From hurd/msg.defs: */
 #define RPCID_SIG_POST 23000
+#define RPCID_SIG_POST_CHLD 23025
 
 
 struct msg_sig_post_request
@@ -40,16 +42,25 @@ struct msg_sig_post_request
   mach_port_name_inlined_t refport;
 };
 
+struct msg_sig_post_chld_request
+{
+  struct msg_sig_post_request base;
+  mach_msg_type_t childtype;
+  pid_t child;
+  mach_msg_type_t statustype;
+  int status;
+};
+
 /* Send the Mach message indicated by msg_spec.  */
 static void *
 blocking_message_send (void *arg)
 {
-  struct msg_sig_post_request *const req = arg;
+  mach_msg_header_t *const req = arg;
   error_t err;
 
   pthread_setname_np (pthread_self (), "message_send");
 
-  err = mach_msg (&req->head, MACH_SEND_MSG, sizeof *req, 0,
+  err = mach_msg (req, MACH_SEND_MSG, req->msgh_size, 0,
 		  MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
 
   switch (err)
@@ -74,26 +85,18 @@ blocking_message_send (void *arg)
   return 0;
 }
 
-/* Send signal SIGNO to MSGPORT with REFPORT as reference.  Don't
-   block in any fashion.  */
-void
-send_signal (mach_port_t msgport,
-	     int signal,
-	     int sigcode,
-	     mach_port_t refport)
+static struct msg_sig_post_request
+make_signal_request (mach_port_t msgport, int signal, int sigcode,
+		     mach_port_t refport)
 {
-  error_t err;
-
-  /* This message buffer might be modified by mach_msg in some error cases,
-     so we cannot safely use a shared static buffer.  */
-  struct msg_sig_post_request message =
+  return (struct msg_sig_post_request)
   {
     .head = {
       /* Message header: */
       .msgh_bits = (MACH_MSGH_BITS_COMPLEX
        | MACH_MSGH_BITS (MACH_MSG_TYPE_COPY_SEND,
 			 MACH_MSG_TYPE_MAKE_SEND_ONCE)),
-      .msgh_size = sizeof message,
+      .msgh_size = sizeof (struct msg_sig_post_request),
       .msgh_remote_port = msgport,
       .msgh_local_port = MACH_PORT_NULL,
       .msgh_seqno = 0,
@@ -137,9 +140,13 @@ send_signal (mach_port_t msgport,
       .name = refport
     }
   };
+}
 
-  err = mach_msg ((mach_msg_header_t *)&message,
-		  MACH_SEND_MSG|MACH_SEND_TIMEOUT, sizeof message, 0,
+static void
+send_signal_request (mach_msg_header_t *message)
+{
+  mach_msg_size_t size = message->msgh_size;
+  error_t err = mach_msg (message, MACH_SEND_MSG|MACH_SEND_TIMEOUT, size, 0,
 		  MACH_PORT_NULL, 0, MACH_PORT_NULL);
   switch (err)
     {
@@ -149,17 +156,18 @@ send_signal (mach_port_t msgport,
 	 The message buffer was modified by a pseudo-receive operation, so
 	 we need to copy its modified contents into a malloc'd buffer.  */
       {
-	struct msg_sig_post_request *copy = malloc (sizeof *copy);
+	mach_msg_header_t *copy = malloc (size);
 	if (copy)
 	  {
 	    pthread_t thread;
 	    error_t err;
-	    memcpy (copy, &message, sizeof message);
+	    memcpy (copy, message, size);
 	    err = pthread_create (&thread, NULL, blocking_message_send, copy);
 	    if (!err)
 	      pthread_detach (thread);
 	    else
 	      {
+		free (copy);
 		errno = err;
 		perror ("pthread_create");
 	      }
@@ -180,4 +188,35 @@ send_signal (mach_port_t msgport,
     default:			/* Other errors are safe to ignore.  */
       break;
     }
+}
+
+void
+send_signal (mach_port_t msgport, int signal, int sigcode, mach_port_t refport)
+{
+  struct msg_sig_post_request message =
+    make_signal_request (msgport, signal, sigcode, refport);
+  send_signal_request (&message.head);
+}
+
+void
+send_sigchld (struct proc *child, int sigcode, int status)
+{
+  struct proc *parent = child->p_parent;
+
+  if (!parent->p_sigchld_details)
+    {
+      send_signal (parent->p_msgport, SIGCHLD, sigcode, parent->p_task);
+      return;
+    }
+
+  struct msg_sig_post_chld_request message =
+    { .base = make_signal_request (parent->p_msgport, SIGCHLD, sigcode,
+				   parent->p_task),
+      .child = child->p_pid, .status = status };
+  message.base.head.msgh_bits = (MACH_MSGH_BITS_COMPLEX
+				| MACH_MSGH_BITS (MACH_MSG_TYPE_COPY_SEND, 0));
+  message.base.head.msgh_id = RPCID_SIG_POST_CHLD;
+  message.base.head.msgh_size = sizeof message;
+  message.childtype = message.statustype = message.base.signaltype;
+  send_signal_request (&message.base.head);
 }

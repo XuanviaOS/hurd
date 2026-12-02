@@ -47,12 +47,9 @@ tickle_startup (void *startupport)
   return NULL;
 }
 
-error_t
-S_proc_setmsgport (struct proc *p,
-		   mach_port_t reply, mach_msg_type_name_t replytype,
-		   mach_port_t msgport,
-		   mach_port_t *oldmsgport,
-		   mach_msg_type_name_t *oldmsgport_type)
+static error_t
+set_msgport (struct proc *p, mach_port_t msgport, int sigchld_details,
+	     mach_port_t *oldmsgport, mach_msg_type_name_t *oldmsgport_type)
 {
   if (!p)
     return EOPNOTSUPP;
@@ -61,6 +58,7 @@ S_proc_setmsgport (struct proc *p,
   *oldmsgport_type = MACH_MSG_TYPE_MOVE_SEND;
 
   p->p_msgport = msgport;
+  p->p_sigchld_details = sigchld_details;
   p->p_deadmsg = 0;
   if (p->p_checkmsghangs)
     prociterate (check_message_return, p);
@@ -84,6 +82,25 @@ S_proc_setmsgport (struct proc *p,
     }
 
   return 0;
+}
+
+error_t
+S_proc_setmsgport (struct proc *p,
+		   mach_port_t reply, mach_msg_type_name_t replytype,
+		   mach_port_t msgport, mach_port_t *oldmsgport,
+		   mach_msg_type_name_t *oldmsgport_type)
+{
+  return set_msgport (p, msgport, 0, oldmsgport, oldmsgport_type);
+}
+
+error_t
+S_proc_setmsgport_with_sigchld (struct proc *p,
+				mach_port_t reply,
+				mach_msg_type_name_t replytype,
+				mach_port_t msgport, mach_port_t *oldmsgport,
+				mach_msg_type_name_t *oldmsgport_type)
+{
+  return set_msgport (p, msgport, 1, oldmsgport, oldmsgport_type);
 }
 
 /* Check to see if process P is blocked trying to get the message port of 

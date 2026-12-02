@@ -1712,6 +1712,16 @@ S_msg_sig_post (mach_port_t msgport,
   return MIG_NO_REPLY;
 }
 
+kern_return_t
+S_msg_sig_post_chld (mach_port_t msgport, int signo, natural_t sigcode,
+		     mach_port_t refport, pid_t child, int status)
+{
+  if (signo != SIGCHLD || refport != mach_task_self ())
+    return EPERM;
+  mach_port_deallocate (mach_task_self (), refport);
+  process_signal (signo);
+  return 0;
+}
 
 /* For the rest of the msg functions, just call the C library's
    internal server stubs usually run in the signal thread.  */

@@ -472,3 +472,10 @@ simpleroutine proc_reauthenticate_complete (
 routine proc_getchildren_rusage (
 	process: process_t;
 	out children_rusage: rusage_t);
+
+/* Like proc_setmsgport, but the new port also implements msg_sig_post_chld.  */
+routine proc_setmsgport_with_sigchld (
+	process: process_t;
+	sreplyport reply_port: sreply_port_t;
+	newmsgport: mach_port_t;
+	out oldmsgport: mach_port_send_t);

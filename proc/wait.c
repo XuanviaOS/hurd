@@ -149,6 +149,22 @@ waiter_cares (pid_t wait_pid, pid_t mypgrp,
 	  (wait_pid == WAIT_MYPGRP && pgrp == mypgrp));
 }
 
+void
+notify_child_exit (struct proc *p)
+{
+  if (WIFSIGNALED (p->p_status))
+    send_sigchld (p, WCOREDUMP (p->p_status) ? CLD_DUMPED : CLD_KILLED,
+		  WTERMSIG (p->p_status));
+  else
+    send_sigchld (p, CLD_EXITED, WEXITSTATUS (p->p_status));
+
+  if (p->p_parent->p_waiting)
+    {
+      pthread_cond_broadcast (&p->p_parent->p_wakeup);
+      p->p_parent->p_waiting = 0;
+    }
+}
+
 /* A process is dying.  Send SIGCHLD to the parent.
    Wake the parent if it is waiting for us to exit. */
 void
@@ -159,19 +175,13 @@ alert_parent (struct proc *p)
   /* ... and descendants.  */
   rusage_add (&p->p_parent->p_child_rusage, &p->p_child_rusage);
 
-  send_signal (p->p_parent->p_msgport, SIGCHLD, CLD_EXITED, p->p_parent->p_task);
-
   if (!p->p_exiting)
     {
       p->p_status = W_EXITCODE (0, SIGKILL);
       p->p_sigcode = -1;
     }
 
-  if (p->p_parent->p_waiting)
-    {
-      pthread_cond_broadcast (&p->p_parent->p_wakeup);
-      p->p_parent->p_waiting = 0;
-    }
+  notify_child_exit (p);
 }
 
 kern_return_t
@@ -296,7 +306,7 @@ S_proc_mark_stop (struct proc *p,
     }
 
   if (!p->p_parent->p_nostopcld)
-    send_signal (p->p_parent->p_msgport, SIGCHLD, CLD_STOPPED, p->p_parent->p_task);
+    send_sigchld (p, CLD_STOPPED, signo);
 
   return 0;
 }
@@ -343,7 +353,7 @@ S_proc_mark_cont (struct proc *p)
     }
 
   if (!p->p_parent->p_nostopcld)
-    send_signal (p->p_parent->p_msgport, SIGCHLD, CLD_CONTINUED, p->p_parent->p_task);
+    send_sigchld (p, CLD_CONTINUED, SIGCONT);
 
   return 0;
 }

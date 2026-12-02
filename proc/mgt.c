@@ -1092,7 +1092,7 @@ process_has_exited (struct proc *p)
     {
       struct proc *reparent_to = init_proc;
       struct proc *tp;		/* will point to the last one.  */
-      int isdead = 0;
+      struct proc *dead_child = NULL;
 
       if (MACH_PORT_VALID (p->p_task_namespace))
 	{
@@ -1119,7 +1119,7 @@ process_has_exited (struct proc *p)
 				    !tp->p_pgrp->pg_orphcnt);
 	  tp->p_parent = reparent_to;
 	  if (tp->p_dead)
-	    isdead = 1;
+	    dead_child = tp;
 	}
       if (tp->p_msgport != MACH_PORT_NULL)
 	nowait_msg_proc_newids (tp->p_msgport, tp->p_task,
@@ -1127,7 +1127,7 @@ process_has_exited (struct proc *p)
 				!tp->p_pgrp->pg_orphcnt);
       tp->p_parent = reparent_to;
       if (tp->p_dead)
-	isdead = 1;
+	dead_child = tp;
 
       /* And now append the lists. */
       tp->p_sib = reparent_to->p_ochild;
@@ -1136,8 +1136,8 @@ process_has_exited (struct proc *p)
       reparent_to->p_ochild = p->p_ochild;
       p->p_ochild->p_prevsib = &reparent_to->p_ochild;
 
-      if (isdead)
-	alert_parent (reparent_to);
+      if (dead_child)
+	notify_child_exit (dead_child);
     }
 
   /* If an operation is in progress for this process, cause it
