@@ -96,11 +96,25 @@ struct elf_siginfo
   int si_errno;			/* Errno.  */
 };
 
-#if defined (i386_THREAD_STATE) || defined (ALPHA_THREAD_STATE) \
-    || defined (AARCH64_THREAD_STATE)
+#if defined (RISCV64_THREAD_STATE)
+typedef struct riscv64_thread_state prgregset_t;
+typedef struct riscv64_float_state prfpregset_t;
+#elif defined (LOONGARCH64_THREAD_STATE)
+typedef struct loongarch64_thread_state prgregset_t;
+typedef struct loongarch64_float_state prfpregset_t;
+#elif defined (MIPS64EL_THREAD_STATE)
+typedef struct mips64el_thread_state prgregset_t;
+typedef struct mips64el_float_state prfpregset_t;
+#elif defined (i386_THREAD_STATE) || defined (ALPHA_THREAD_STATE) \
+      || defined (AARCH64_THREAD_STATE)
 typedef gregset_t prgregset_t;
 typedef fpregset_t prfpregset_t;
+#endif
 
+#if defined (i386_THREAD_STATE) || defined (ALPHA_THREAD_STATE) \
+    || defined (AARCH64_THREAD_STATE) || defined (RISCV64_THREAD_STATE) \
+    || defined (LOONGARCH64_THREAD_STATE) || defined (MIPS64EL_THREAD_STATE)
+# define __HURD_HAVE_LWPSTATUS 1
 /* This structure describes the state of one thread.  GDB examines
    pr_cursig to see what killed the process, so those are set in the
    record for every thread.  The `pr_lwpid' member contains a value

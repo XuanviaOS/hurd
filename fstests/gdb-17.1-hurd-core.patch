@@ -1,0 +1,264 @@
+--- a/bfd/elf.c
++++ b/bfd/elf.c
+@@ -10927,6 +10927,60 @@
+ }
+ #endif /* defined (HAVE_PSTATUS_T) */
+
++static unsigned int
++elfcore_hurd_reg_offset (bfd *abfd, unsigned int *gregs, unsigned int *fpregs)
++{
++  const Elf_Internal_Ehdr *ehdr = elf_elfheader (abfd);
++  if (ehdr->e_ident[EI_CLASS] != ELFCLASS64
++      || ehdr->e_ident[EI_OSABI] != ELFOSABI_NONE
++      || !bfd_little_endian (abfd))
++    return 0;
++
++  switch (ehdr->e_machine)
++    {
++    case EM_AARCH64:
++      *gregs = 280;
++      *fpregs = 544;
++      return 24;
++    case EM_RISCV:
++      *gregs = 264;
++      *fpregs = 264;
++      return 24;
++    case EM_LOONGARCH:
++      *gregs = 264;
++      *fpregs = 272;
++      return 24;
++    case EM_MIPS:
++      *gregs = 288;
++      *fpregs = 264;
++      return 24;
++    default:
++      return 0;
++    }
++}
++
++static bool
++elfcore_grok_hurd_lwpstatus (bfd *abfd, Elf_Internal_Note *note,
++			    unsigned int offset, unsigned int gregs,
++			    unsigned int fpregs)
++{
++  unsigned int id = bfd_get_32 (abfd, note->descdata + 4);
++  if (id >= INT_MAX)
++    return false;
++  elf_tdata (abfd)->core->lwpid = id + 1;
++  if (elf_tdata (abfd)->core->signal == 0)
++    elf_tdata (abfd)->core->signal = bfd_get_32 (abfd, note->descdata + 8);
++
++  if (!bfd_get_section_by_name (abfd, ".note.hurd.core")
++      && !bfd_make_section_anyway_with_flags (abfd, ".note.hurd.core", 0))
++    return false;
++
++  return (_bfd_elfcore_make_pseudosection (abfd, NOTE_PSEUDO_SECTION_REG,
++					  gregs, note->descpos + offset)
++	  && _bfd_elfcore_make_pseudosection (abfd, NOTE_PSEUDO_SECTION_REG2,
++					    fpregs, note->descpos + offset + gregs));
++}
++
+ #if defined (HAVE_LWPSTATUS_T)
+ static bool
+ elfcore_grok_lwpstatus (bfd *abfd, Elf_Internal_Note *note)
+@@ -11230,14 +11284,34 @@
+       return true;
+ #endif
+
+-#if defined (HAVE_PSTATUS_T)
+     case NT_PSTATUS:
++      {
++	unsigned int gregs, fpregs;
++	if (note->namesz == sizeof "CORE" && streq (note->namedata, "CORE")
++	    && note->descsz == 88 && elfcore_hurd_reg_offset (abfd, &gregs, &fpregs))
++	  {
++	    elf_tdata (abfd)->core->pid = bfd_get_32 (abfd, note->descdata + 8);
++	    return true;
++	  }
++      }
++#if defined (HAVE_PSTATUS_T)
+       return elfcore_grok_pstatus (abfd, note);
++#else
++      return true;
+ #endif
+
+-#if defined (HAVE_LWPSTATUS_T)
+     case NT_LWPSTATUS:
++      {
++	unsigned int gregs, fpregs;
++	unsigned int offset = elfcore_hurd_reg_offset (abfd, &gregs, &fpregs);
++	if (offset && note->descsz == offset + gregs + fpregs
++	    && note->namesz == sizeof "CORE" && streq (note->namedata, "CORE"))
++	  return elfcore_grok_hurd_lwpstatus (abfd, note, offset, gregs, fpregs);
++      }
++#if defined (HAVE_LWPSTATUS_T)
+       return elfcore_grok_lwpstatus (abfd, note);
++#else
++      return true;
+ #endif
+
+     case NT_FPREGSET:		/* FIXME: rename to NT_PRFPREG.  */
+--- a/gdb/Makefile.in
++++ b/gdb/Makefile.in
+@@ -1058,6 +1058,7 @@
+ 	ax-general.c \
+ 	bcache.c \
+ 	bfd-target.c \
++	hurd-core.c \
+ 	block.c \
+ 	blockframe.c \
+ 	break-catch-exec.c \
+--- a/gdb/osabi.c
++++ b/gdb/osabi.c
+@@ -472,6 +472,10 @@
+   unsigned int elfosabi;
+   enum gdb_osabi osabi = GDB_OSABI_UNKNOWN;
+
++  if (bfd_get_format (abfd) == bfd_core
++      && bfd_get_section_by_name (abfd, ".note.hurd.core") != nullptr)
++    return GDB_OSABI_HURD;
++
+   elfosabi = elf_elfheader (abfd)->e_ident[EI_OSABI];
+
+   switch (elfosabi)
+--- /dev/null
++++ b/gdb/hurd-core.c
+@@ -0,0 +1,125 @@
++#include "arch/aarch64.h"
++#include "arch/loongarch.h"
++#include "gdbarch.h"
++#include "mips-tdep.h"
++#include "osabi.h"
++#include "regcache.h"
++#include "regset.h"
++#include "riscv-tdep.h"
++#include "solib-svr4.h"
++
++static const regcache_map_entry aarch64_gregs[] =
++{
++  { 33, AARCH64_X0_REGNUM, 8 },
++  { 1, REGCACHE_MAP_SKIP, 8 },
++  { 1, AARCH64_CPSR_REGNUM, 8 },
++  { 0 }
++};
++
++static const regcache_map_entry aarch64_fpregs[] =
++{
++  { 32, AARCH64_V0_REGNUM, 16 },
++  { 1, AARCH64_FPSR_REGNUM, 8 },
++  { 1, AARCH64_FPCR_REGNUM, 8 },
++  { 0 }
++};
++
++static const regcache_map_entry riscv_gregs[] =
++{
++  { 32, RISCV_ZERO_REGNUM, 8 },
++  { 1, RISCV_PC_REGNUM, 8 },
++  { 0 }
++};
++
++static const regcache_map_entry riscv_fpregs[] =
++{
++  { 32, RISCV_FIRST_FP_REGNUM, 8 },
++  { 1, RISCV_CSR_FCSR_REGNUM, 8 },
++  { 0 }
++};
++
++static const regcache_map_entry loongarch_gregs[] =
++{
++  { 32, 0, 8 },
++  { 1, LOONGARCH_PC_REGNUM, 8 },
++  { 0 }
++};
++
++static const regcache_map_entry loongarch_fpregs[] =
++{
++  { 32, LOONGARCH_FIRST_FP_REGNUM, 8 },
++  { 8, LOONGARCH_FIRST_FCC_REGNUM, 1 },
++  { 1, LOONGARCH_FCSR_REGNUM, 8 },
++  { 0 }
++};
++
++static const regcache_map_entry mips_gregs[] =
++{
++  { 32, MIPS_ZERO_REGNUM, 8 },
++  { 1, MIPS_EMBED_LO_REGNUM, 8 },
++  { 1, MIPS_EMBED_HI_REGNUM, 8 },
++  { 1, MIPS_EMBED_PC_REGNUM, 8 },
++  { 0 }
++};
++
++static const regcache_map_entry mips_fpregs[] =
++{
++  { 32, MIPS_EMBED_FP0_REGNUM, 8 },
++  { 1, MIPS_EMBED_FP0_REGNUM + 32, 4 },
++  { 0 }
++};
++
++struct hurd_core_regsets
++{
++  bfd_architecture arch;
++  int gregs_size;
++  int fpregs_size;
++  regset gregs;
++  regset fpregs;
++};
++
++static const hurd_core_regsets hurd_regsets[] =
++{
++  { bfd_arch_aarch64, 280, 544,
++    { aarch64_gregs, regcache_supply_regset, nullptr },
++    { aarch64_fpregs, regcache_supply_regset, nullptr } },
++  { bfd_arch_riscv, 264, 264,
++    { riscv_gregs, regcache_supply_regset, nullptr },
++    { riscv_fpregs, regcache_supply_regset, nullptr } },
++  { bfd_arch_loongarch, 264, 272,
++    { loongarch_gregs, regcache_supply_regset, nullptr },
++    { loongarch_fpregs, regcache_supply_regset, nullptr } },
++  { bfd_arch_mips, 288, 264,
++    { mips_gregs, regcache_supply_regset, nullptr },
++    { mips_fpregs, regcache_supply_regset, nullptr } },
++};
++
++static void
++hurd_iterate_core_regsets (gdbarch *arch, iterate_over_regset_sections_cb *cb,
++			   void *data, const regcache *cache)
++{
++  for (const hurd_core_regsets &sections : hurd_regsets)
++    if (sections.arch == gdbarch_bfd_arch_info (arch)->arch)
++      {
++	cb (".reg", sections.gregs_size, sections.gregs_size,
++	    &sections.gregs, nullptr, data);
++	cb (".reg2", sections.fpregs_size, sections.fpregs_size,
++	    &sections.fpregs, nullptr, data);
++	return;
++      }
++}
++
++static void
++hurd_core_init_abi (gdbarch_info info, gdbarch *arch)
++{
++  set_gdbarch_iterate_over_regset_sections (arch, hurd_iterate_core_regsets);
++  set_solib_svr4_ops (arch, make_svr4_lp64_solib_ops);
++}
++
++INIT_GDB_FILE (hurd_core)
++{
++  for (const hurd_core_regsets &sections : hurd_regsets)
++    if (bfd_lookup_arch (sections.arch, 0) != nullptr)
++      gdbarch_register_osabi (sections.arch, 0, GDB_OSABI_HURD,
++			    hurd_core_init_abi);
++}
+--- a/gdb/riscv-tdep.c
++++ b/gdb/riscv-tdep.c
+@@ -3997,6 +3997,10 @@
+   if (features.xlen == 0)
+     features.xlen = info.bfd_arch_info->bits_per_word == 32 ? 4 : 8;
+ 
++  if (info.osabi == GDB_OSABI_HURD && features.xlen == 8
++      && info.abfd != nullptr && bfd_get_format (info.abfd) == bfd_core)
++    features.flen = 8;
++
+   /* Now build a target description based on the feature set.  */
+   return riscv_lookup_target_description (features);
+ }

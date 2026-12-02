@@ -226,14 +226,44 @@ fetch_thread_fpregset (thread_t thread, prfpregset_t *fpregs)
 
 #elif defined (RISCV64_THREAD_STATE)
 # define ELF_MACHINE EM_RISCV
+# define CORE_THREAD_STATE RISCV64_THREAD_STATE
+# define CORE_FLOAT_STATE RISCV64_FLOAT_STATE
 #elif defined (LOONGARCH64_THREAD_STATE)
 # define ELF_MACHINE EM_LOONGARCH
+# define CORE_THREAD_STATE LOONGARCH64_THREAD_STATE
+# define CORE_FLOAT_STATE LOONGARCH64_FLOAT_STATE
 #elif defined (MIPS64EL_THREAD_STATE)
 # define ELF_MACHINE EM_MIPS
+# define CORE_THREAD_STATE MIPS64EL_THREAD_STATE
+# define CORE_FLOAT_STATE MIPS64EL_FLOAT_STATE
 
 #else
 # warning "do not understand this machine flavor, no registers in dumps"
 # define ELF_MACHINE		EM_NONE
+#endif
+
+#ifdef CORE_THREAD_STATE
+static inline void
+fetch_thread_regset (thread_t thread, prgregset_t *gregs)
+{
+  prgregset_t state;
+  mach_msg_type_number_t count = sizeof (state) / sizeof (natural_t);
+  error_t err = thread_get_state (thread, CORE_THREAD_STATE,
+				  (thread_state_t) &state, &count);
+  if (err == 0 && count == sizeof (state) / sizeof (natural_t))
+    *gregs = state;
+}
+
+static inline void
+fetch_thread_fpregset (thread_t thread, prfpregset_t *fpregs)
+{
+  prfpregset_t state;
+  mach_msg_type_number_t count = sizeof (state) / sizeof (natural_t);
+  error_t err = thread_get_state (thread, CORE_FLOAT_STATE,
+				  (thread_state_t) &state, &count);
+  if (err == 0 && count == sizeof (state) / sizeof (natural_t))
+    *fpregs = state;
+}
 #endif
 
 
@@ -281,8 +311,7 @@ dump_core (task_t task, file_t file, off_t corelimit,
   size_t wrote;
 
   pid_t pid;
-#if defined (i386_THREAD_STATE) || defined (ALPHA_THREAD_STATE) \
-    || defined (AARCH64_THREAD_STATE)
+#ifdef __HURD_HAVE_LWPSTATUS
   thread_t *threads;
   mach_msg_type_number_t nthreads;
 #endif
@@ -583,8 +612,7 @@ dump_core (task_t task, file_t file, off_t corelimit,
   if (err || (corelimit >= 0 && corelimit <= offset))
     return err;
 
-#if defined (i386_THREAD_STATE) || defined (ALPHA_THREAD_STATE) \
-    || defined (AARCH64_THREAD_STATE)
+#ifdef __HURD_HAVE_LWPSTATUS
   /* Now examine all the threads in the task.
      For each thread we produce one or more notes.  */
   err = task_threads (task, &threads, &nthreads);
