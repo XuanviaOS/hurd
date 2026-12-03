@@ -79,14 +79,14 @@ xattr_entry_hash (struct ext2_xattr_header *header,
 {
 
   __u32 hash = 0;
-  char *name = entry->e_name;
+  const char *name = entry->e_name;
   int n;
 
   for (n = 0; n < entry->e_name_len; n++)
     {
       hash = (hash << NAME_HASH_SHIFT)
         ^ (hash >> (8 * sizeof (hash) - NAME_HASH_SHIFT))
-	    ^ *name++;
+	    ^ (ext4_metadata_csum ? (unsigned char) name[n] : name[n]);
     }
 
   if (entry->e_value_block == 0 && entry->e_value_size != 0)
@@ -451,7 +451,8 @@ ext4_scan_xattrs (const char *base, size_t start, size_t size,
       if (next + 4 > values_start
 	  || memchr (entry->e_name, 0, entry->e_name_len))
 	return EIO;
-      if (entry->e_value_block || (entry->e_name_index != 1 && entry->e_name_index != 10))
+
+      if (entry->e_value_block)
 	return EOPNOTSUPP;
       if (value_offset > size)
 	return EIO;
@@ -465,7 +466,7 @@ ext4_scan_xattrs (const char *base, size_t start, size_t size,
 	    values_start = value_offset;
 	}
 
-      if (search->name)
+      if (search && search->name)
 	{
 	  size_t length = search->capacity;
 	  error_t err = xattr_entry_get ((void *) base, entry, search->name,
@@ -480,7 +481,7 @@ ext4_scan_xattrs (const char *base, size_t start, size_t size,
 	  else if (err != ENODATA)
 	    return err;
 	}
-      else
+      else if (search && (entry->e_name_index == 1 || entry->e_name_index == 10))
 	{
 	  const char *prefix = entry->e_name_index == 1 ? "user." : "gnu.";
 	  size_t prefix_length = strlen (prefix);
@@ -501,59 +502,86 @@ ext4_scan_xattrs (const char *base, size_t start, size_t size,
   return EIO;
 }
 
+static pthread_mutex_t ext4_xattr_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint32_t
+ext4_xattr_block_checksum (block_t block, const void *data)
+{
+  uint64_t disk_block = htole64 (block);
+  uint32_t crc = ext4_crc32c (ext4_checksum_seed, &disk_block, sizeof disk_block);
+  return htole32 (ext4_crc32c_zero (crc, data, block_size,
+		  offsetof (struct ext2_xattr_header, h_checksum), 4));
+}
+
+static error_t
+ext4_xattr_block_ref (block_t block, struct ext2_xattr_header **result)
+{
+  if (block < group_desc_block_end || block >= le32toh (sblock->s_blocks_count))
+    return EIO;
+
+  struct ext2_xattr_header *header = disk_cache_block_ref (block);
+  if (!xattr_header_valid (header) || !header->h_refcount
+      || header->h_checksum != ext4_xattr_block_checksum (block, header))
+    {
+      disk_cache_block_deref (header);
+      return EIO;
+    }
+  *result = header;
+  return 0;
+}
+
+static error_t
+ext4_xattr_inline_area (const struct ext2_inode *inode, size_t *start)
+{
+  *start = global_inode_size;
+  if (global_inode_size <= EXT2_GOOD_OLD_INODE_SIZE)
+    return 0;
+
+  const char *raw = (const void *) inode;
+  size_t extra = ext4_get_le16 (raw + EXT2_GOOD_OLD_INODE_SIZE);
+  size_t offset = EXT2_GOOD_OLD_INODE_SIZE + extra;
+  if (offset > global_inode_size)
+    return EIO;
+  if (global_inode_size - offset >= 4 && ext4_get_le32 (raw + offset))
+    {
+      if (global_inode_size - offset < 8
+	  || ext4_get_le32 (raw + offset) != EXT2_XATTR_BLOCK_MAGIC)
+	return EIO;
+      *start = offset + 4;
+    }
+  return 0;
+}
+
 error_t
 ext4_read_xattrs (const struct ext2_inode *inode, const char *name,
 		  char *buffer, size_t *length)
 {
   struct ext4_xattr_search search = { name, buffer, buffer ? *length : 0, 0, 0 };
-  const char *raw = (const void *) inode;
-  error_t err = 0;
-  if (global_inode_size > EXT2_GOOD_OLD_INODE_SIZE)
+  size_t start;
+  error_t err = ext4_xattr_inline_area (inode, &start);
+  if (err)
+    return err;
+  if (start < global_inode_size)
     {
-      const char *extra = raw + EXT2_GOOD_OLD_INODE_SIZE;
-      size_t offset = EXT2_GOOD_OLD_INODE_SIZE + ext4_get_le16 (extra);
-      if (offset > global_inode_size)
-	return EIO;
-      if (global_inode_size - offset >= 4 && ext4_get_le32 (raw + offset))
-	{
-	  if (ext4_get_le32 (raw + offset) != EXT2_XATTR_BLOCK_MAGIC)
-	    return EIO;
-	  offset += 4;
-	  err = ext4_scan_xattrs (raw + offset, 0, global_inode_size - offset, &search);
-	  if (err)
-	    return err;
-	}
+      err = ext4_scan_xattrs ((const char *) inode + start, 0,
+			     global_inode_size - start, &search);
+      if (err)
+	return err;
     }
 
   block_t block = le32toh (inode->i_file_acl);
   if (block)
     {
-      if (block < group_desc_block_end || block >= le32toh (sblock->s_blocks_count))
-	return EIO;
-      void *data = NULL;
-      size_t bytes = 0;
-      err = store_read (store, (store_offset_t) block << log2_dev_blocks_per_fs_block,
-			block_size, &data, &bytes);
-      if (!err && bytes != block_size)
-	err = EIO;
+      struct ext2_xattr_header *header;
+      pthread_mutex_lock (&ext4_xattr_lock);
+      err = ext4_xattr_block_ref (block, &header);
       if (!err)
 	{
-	  struct ext2_xattr_header *header = data;
-	  uint64_t disk_block = htole64 (block);
-	  uint32_t crc = ext4_crc32c (ext4_checksum_seed, &disk_block, sizeof disk_block);
-	  crc = ext4_crc32c_zero (crc, data, bytes,
-				 offsetof (struct ext2_xattr_header, h_checksum), 4);
-	  if (!xattr_header_valid (header) || !header->h_refcount
-	      || crc != le32toh (header->h_checksum))
-	    {
-	      ext2_warning ("ext4 extended attribute block %u checksum or header invalid", block);
-	      err = EIO;
-	    }
-	  else
-	    err = ext4_scan_xattrs (data, sizeof *header, bytes, &search);
+	  err = ext4_scan_xattrs ((const void *) header, sizeof *header,
+				 block_size, &search);
+	  disk_cache_block_deref (header);
 	}
-      if (bytes)
-	munmap (data, bytes);
+      pthread_mutex_unlock (&ext4_xattr_lock);
       if (err)
 	return err;
     }
@@ -564,6 +592,279 @@ ext4_read_xattrs (const struct ext2_inode *inode, const char *name,
   return 0;
 }
 
+static void
+ext4_release_xattr_block (block_t block, struct ext2_xattr_header *header)
+{
+  uint32_t refs = le32toh (header->h_refcount);
+  if (refs == 1)
+    {
+      flush_global_ptr (header, 1);
+      ext2_free_blocks (block, 1);
+    }
+  else
+    {
+      header->h_refcount = htole32 (refs - 1);
+      header->h_checksum = ext4_xattr_block_checksum (block, header);
+      record_global_poke (header);
+    }
+}
+
+static error_t
+ext4_free_xattr_block (struct node *node, struct ext2_inode *inode)
+{
+  block_t block = le32toh (inode->i_file_acl);
+  struct ext2_xattr_header *header = NULL;
+  diskfs_transaction_t *txn = journal_thread_transaction ();
+  error_t err = 0;
+
+  if (!block)
+    goto done;
+  pthread_mutex_lock (&ext4_xattr_lock);
+  err = ext4_xattr_block_ref (block, &header);
+  if (!err)
+    err = journal_get_write_access (txn, dino_block (node->cache_id));
+  if (!err && le32toh (header->h_refcount) > 1)
+    err = journal_get_write_access (txn, block);
+  if (!err)
+    {
+      ext4_release_xattr_block (block, header);
+      header = NULL;
+      inode->i_file_acl = 0;
+      node->dn_stat.st_blocks -= 1 << log2_stat_blocks_per_fs_block;
+      ext2_set_inode_blocks (inode, node->dn_stat.st_blocks);
+      ext4_update_inode_checksum (inode, node->cache_id);
+      record_global_poke (inode);
+      inode = NULL;
+    }
+  if (header)
+    disk_cache_block_deref (header);
+  pthread_mutex_unlock (&ext4_xattr_lock);
+done:
+  if (inode)
+    dino_deref (inode);
+  return err;
+}
+
+struct ext4_xattr_pack
+{
+  char *data;
+  size_t next;
+  size_t values;
+  int external;
+};
+
+static error_t
+ext4_pack_xattr (struct ext4_xattr_pack *pack, unsigned int index,
+		 const char *name, size_t name_len, const char *value, size_t len)
+{
+  size_t entry_size = EXT2_XATTR_ENTRY_SIZE (name_len);
+  size_t value_size = EXT2_XATTR_ALIGN (len);
+  if (entry_size + value_size + 4 > pack->values - pack->next)
+    return ENOSPC;
+
+  struct ext2_xattr_entry *entry = (void *) (pack->data + pack->next);
+  pack->next += entry_size;
+  pack->values -= value_size;
+  entry->e_name_len = name_len;
+  entry->e_name_index = index;
+  entry->e_value_offs = len ? htole16 (pack->values) : 0;
+  entry->e_value_size = htole32 (len);
+  memcpy (entry->e_name, name, name_len);
+  if (len)
+    memcpy (pack->data + pack->values, value, len);
+  if (pack->external)
+    xattr_entry_hash ((void *) pack->data, entry);
+  return 0;
+}
+
+static error_t
+ext4_repack_xattrs (const char *old, char *data, size_t start, size_t size,
+		   int index, const char *suffix, const char *value, size_t len)
+{
+  struct ext4_xattr_pack pack = { data, start, size, start != 0 };
+  size_t suffix_len = strlen (suffix);
+  memset (data, 0, size);
+  const struct ext2_xattr_entry *entry = old ? (const void *) (old + start) : NULL;
+  for (; entry && !EXT2_XATTR_ENTRY_LAST (entry); entry = EXT2_XATTR_ENTRY_NEXT (entry))
+    {
+      int cmp = index - entry->e_name_index;
+      if (!cmp)
+	cmp = (int) suffix_len - entry->e_name_len;
+      if (!cmp)
+	cmp = memcmp (suffix, entry->e_name, suffix_len);
+
+      if (value && (cmp == 0 || (pack.external && cmp < 0)))
+	{
+	  error_t err = ext4_pack_xattr (&pack, index, suffix, suffix_len, value, len);
+	  if (err)
+	    return err;
+	  value = NULL;
+	}
+      if (cmp)
+	{
+	  error_t err = ext4_pack_xattr (&pack, entry->e_name_index, entry->e_name,
+					entry->e_name_len,
+					old + le16toh (entry->e_value_offs),
+					le32toh (entry->e_value_size));
+	  if (err)
+	    return err;
+	}
+    }
+  if (value)
+    return ext4_pack_xattr (&pack, index, suffix, suffix_len, value, len);
+  return 0;
+}
+
+static error_t
+ext4_set_xattr (struct node *node, const char *name, const char *value,
+		size_t len, int flags)
+{
+  int index;
+  const char *suffix;
+  if (!xattr_prefixes[xattr_name_prefix (name, &index, &suffix)].prefix)
+    return EOPNOTSUPP;
+  if ((!value && flags) || (flags & XATTR_CREATE && flags & XATTR_REPLACE))
+    return EINVAL;
+
+  diskfs_transaction_t *txn = journal_thread_transaction ();
+  if (!txn)
+    return EROFS;
+  struct ext2_inode *inode = dino_ref (node->cache_id);
+  struct ext2_xattr_header *old = NULL;
+  block_t block = le32toh (inode->i_file_acl);
+  block_t allocated = 0;
+  size_t start;
+  struct ext4_xattr_search search = { .name = name };
+  char inline_data[global_inode_size] __attribute__ ((aligned (4)));
+  char external_data[block_size] __attribute__ ((aligned (4)));
+  int migrate = 0;
+
+  pthread_mutex_lock (&ext4_xattr_lock);
+  error_t err = ext4_xattr_inline_area (inode, &start);
+  if (!err && start < global_inode_size)
+    err = ext4_scan_xattrs ((const char *) inode + start, 0,
+			    global_inode_size - start, &search);
+  if (err)
+    goto out;
+  int inline_found = search.found;
+  if (block)
+    {
+      err = ext4_xattr_block_ref (block, &old);
+      if (!err)
+	err = ext4_scan_xattrs ((const void *) old, sizeof *old, block_size, &search);
+      if (err)
+	goto out;
+    }
+  if ((flags & XATTR_CREATE) && search.found)
+    {
+      err = EEXIST;
+      goto out;
+    }
+  if ((!value || (flags & XATTR_REPLACE)) && !search.found)
+    {
+      err = ENODATA;
+      goto out;
+    }
+
+  if (inline_found)
+    {
+      const char *inline_old = (const char *) inode + start;
+      size_t inline_size = global_inode_size - start;
+      err = ext4_repack_xattrs (inline_old, inline_data, 0, inline_size,
+			       index, suffix, value, len);
+      if (err == ENOSPC && value)
+	{
+	  migrate = 1;
+	  err = ext4_repack_xattrs (inline_old, inline_data, 0, inline_size,
+				   index, suffix, NULL, 0);
+	}
+      if (err)
+	goto out;
+    }
+
+  err = journal_get_write_access (txn, dino_block (node->cache_id));
+  if (err)
+    goto out;
+  if (!inline_found || migrate)
+    {
+      err = ext4_repack_xattrs ((const void *) old, external_data, sizeof *old,
+			       block_size, index, suffix, value, len);
+      if (err)
+	goto out;
+
+      struct ext2_xattr_header *header = (void *) external_data;
+      struct ext2_xattr_entry *first = EXT2_XATTR_ENTRY_FIRST (header);
+      block_t target = 0;
+      if (!EXT2_XATTR_ENTRY_LAST (first))
+	{
+	  if (old && le32toh (old->h_refcount) == 1)
+	    target = block;
+	  else
+	    {
+	      block_t goal = le32toh (sblock->s_first_data_block)
+		+ node->dn->info.i_block_group * EXT2_BLOCKS_PER_GROUP (sblock);
+	      allocated = ext2_new_block (goal, 0, 0, 0);
+	      if (!allocated)
+		{
+		  err = ENOSPC;
+		  goto out;
+		}
+	      target = allocated;
+	    }
+	  err = journal_get_write_access (txn, target);
+	  if (err)
+	    goto out;
+	}
+      if (old && target != block && le32toh (old->h_refcount) > 1)
+	{
+	  err = journal_get_write_access (txn, block);
+	  if (err)
+	    goto out;
+	}
+      if (target)
+	{
+	  header->h_magic = htole32 (EXT2_XATTR_BLOCK_MAGIC);
+	  header->h_blocks = header->h_refcount = htole32 (1);
+	  xattr_entry_rehash (header, first);
+	  header->h_checksum = ext4_xattr_block_checksum (target, header);
+	  void *data = target == block ? old : disk_cache_block_ref (target);
+	  memcpy (data, header, block_size);
+	  record_global_poke (data);
+	  if (target == block)
+	    old = NULL;
+	}
+      if (old)
+	{
+	  ext4_release_xattr_block (block, old);
+	  old = NULL;
+	}
+      inode->i_file_acl = htole32 (target);
+      node->dn_stat.st_blocks += ((int) !!target - (int) !!block)
+	* (1 << log2_stat_blocks_per_fs_block);
+      ext2_set_inode_blocks (inode, node->dn_stat.st_blocks);
+      allocated = 0;
+    }
+  if (inline_found)
+    {
+      memcpy ((char *) inode + start, inline_data, global_inode_size - start);
+      if (!ext4_get_le32 (inline_data))
+	memset ((char *) inode + start - 4, 0, 4);
+    }
+  ext4_update_inode_checksum (inode, node->cache_id);
+  record_global_poke (inode);
+  inode = NULL;
+  node->dn_set_ctime = node->dn_stat_dirty = 1;
+
+out:
+  if (allocated)
+    ext2_free_blocks (allocated, 1);
+  if (old)
+    disk_cache_block_deref (old);
+  pthread_mutex_unlock (&ext4_xattr_lock);
+  if (inode)
+    dino_deref (inode);
+  return err;
+}
 
 /*
  * Given a node, free extended attributes block associated with
@@ -590,6 +891,8 @@ ext2_free_xattr_block (struct node *np)
   block = NULL;
 
   ei = dino_ref (np->cache_id);
+  if (ext4_metadata_csum)
+    return ext4_free_xattr_block (np, ei);
   blkno = ei->i_file_acl;
 
   if (blkno == 0)
@@ -619,7 +922,6 @@ ext2_free_xattr_block (struct node *np)
 
        ext2_free_blocks (blkno, 1);
 
-       np->dn_stat.st_blocks -= 1 << log2_stat_blocks_per_fs_block;
        np->dn_stat.st_mode &= ~S_IPTRANS;
        np->dn_set_ctime = 1;
     }
@@ -635,6 +937,8 @@ ext2_free_xattr_block (struct node *np)
 
   journal_get_write_access (txn, boffs_block (bptr_offs (ei)));
   ei->i_file_acl = 0;
+  np->dn_stat.st_blocks -= 1 << log2_stat_blocks_per_fs_block;
+  ext2_set_inode_blocks (ei, np->dn_stat.st_blocks);
   record_global_poke (ei);
 
   return err;
@@ -851,6 +1155,8 @@ ext2_set_xattr (struct node *np, const char *name, const char *value,
 
   if (strlen(name) > 255 || len > block_size)
     return ERANGE;
+  if (ext4_metadata_csum)
+    return ext4_set_xattr (np, name, value, len, flags);
   txn = journal_thread_transaction ();
 
   ei = dino_ref (np->cache_id);
@@ -1028,6 +1334,7 @@ ext2_set_xattr (struct node *np, const char *name, const char *value,
 
 	      journal_get_write_access (txn, boffs_block (bptr_offs (ei)));
 	      ei->i_file_acl = blkno;
+	      ext2_set_inode_blocks (ei, np->dn_stat.st_blocks);
 	      record_global_poke (ei);
 	    }
 	  else

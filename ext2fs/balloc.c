@@ -332,9 +332,12 @@ ext2_free_blocks (block_t block, unsigned long count)
 	 record_global_poke calls also run under it.  Make global_lock a
 	 mutex.  The same applies in ext2_new_block, diskfs_free_node and
 	 ext2_alloc_inode.  */
-      journal_get_write_access (txn, le32toh (gdp->bg_block_bitmap));
-      journal_get_write_access (txn, boffs_block (bptr_offs (gdp)));
-      bh = disk_cache_block_ref (le32toh (gdp->bg_block_bitmap));
+      if (journal_get_write_access (txn, le32toh (gdp->bg_block_bitmap))
+	  || journal_get_write_access (txn, bptr_block (gdp)))
+	ext2_panic ("cannot journal block bitmap and descriptor for group %lu", block_group);
+      bh = ext2_allocation_bitmap (block_group, gdp, 0, 0);
+      if (!bh)
+	ext2_panic ("cannot free blocks with an invalid bitmap in group %lu", block_group);
 
       if (in_range (le32toh (gdp->bg_block_bitmap), block, gcount) ||
 	  in_range (le32toh (gdp->bg_inode_bitmap), block, gcount) ||
@@ -366,6 +369,7 @@ ext2_free_blocks (block_t block, unsigned long count)
 	      }
 	  }
 
+      ext4_update_allocation_bitmap (block_group, gdp, bh, 0);
       record_global_poke (bh);
       disk_cache_block_ref_ptr (gdp);
       record_global_poke (gdp);
@@ -443,7 +447,12 @@ ext2_new_block (block_t goal,
       j = (goal - le32toh (sblock->s_first_data_block)) %
 	le32toh (sblock->s_blocks_per_group);
       gdp = group_desc (i);
-      bh = disk_cache_block_ref (le32toh (gdp->bg_block_bitmap));
+      bh = ext2_allocation_bitmap (i, gdp, 0, 1);
+      if (!bh)
+	{
+	  j = 0;
+	  goto sync_out;
+	}
       if (!test_bit (j, bh) && !is_busy (i, j))
 	{
 	  rsv_len = left;
@@ -472,7 +481,12 @@ repeat:
       if (j)
 	goal_attempts++;
 #endif
-      bh = disk_cache_block_ref (le32toh (gdp->bg_block_bitmap));
+      bh = ext2_allocation_bitmap (i, gdp, 0, 1);
+      if (!bh)
+	{
+	  j = 0;
+	  goto sync_out;
+	}
       map = search_map (i, bh, steal);
 
       ext2_debug ("goal is at %d:%d", i, j);
@@ -590,7 +604,12 @@ repeat:
       return 0;
     }
   assert_backtrace (bh == NULL);
-  bh = disk_cache_block_ref (le32toh (gdp->bg_block_bitmap));
+  bh = ext2_allocation_bitmap (i, gdp, 0, 1);
+  if (!bh)
+    {
+      j = 0;
+      goto sync_out;
+    }
   map = search_map (i, bh, steal);
   r = memscan (map, 0, le32toh (sblock->s_blocks_per_group) >> 3);
   j = (r - map) << 3;
@@ -619,13 +638,29 @@ search_back:
 got_block:
   assert_backtrace (bh != NULL);
   /* XXX TODO: Called under global_lock; see ext2_free_blocks.  */
-  journal_get_write_access (txn, le32toh (gdp->bg_block_bitmap));
-  journal_get_write_access (txn, boffs_block (bptr_offs (gdp)));
+  if (journal_get_write_access (txn, le32toh (gdp->bg_block_bitmap))
+      || journal_get_write_access (txn, bptr_block (gdp)))
+    {
+      disk_cache_block_deref (bh);
+      bh = NULL;
+      j = 0;
+      goto sync_out;
+    }
 
   ext2_debug ("using block group %d (%d)", i, le16toh (gdp->bg_free_blocks_count));
 
   tmp = j + i * le32toh (sblock->s_blocks_per_group) +
     le32toh (sblock->s_first_data_block);
+
+  if ((block_t) tmp >= le32toh (sblock->s_blocks_count))
+    {
+      ext2_error ("block >= blocks count - block_group = %d, block=%u",
+		  i, (block_t) tmp);
+      disk_cache_block_deref (bh);
+      bh = NULL;
+      j = 0;
+      goto sync_out;
+    }
 
   if (tmp == le32toh (gdp->bg_block_bitmap) ||
       tmp == le32toh (gdp->bg_inode_bitmap) ||
@@ -675,20 +710,13 @@ got_block:
 
   j = tmp;
 
-  record_global_poke (bh);
-  bh = NULL;
-
-  if (j >= le32toh (sblock->s_blocks_count))
-    {
-      ext2_error ("block >= blocks count - block_group = %d, block=%d", i, j);
-      j = 0;
-      goto sync_out;
-    }
-
   ext2_debug ("allocating block %d; goal hits %d of %d",
 	      j, goal_hits, goal_attempts);
 
   gdp->bg_free_blocks_count = htole16 (le16toh (gdp->bg_free_blocks_count) - 1);
+  ext4_update_allocation_bitmap (i, gdp, bh, 0);
+  record_global_poke (bh);
+  bh = NULL;
   disk_cache_block_ref_ptr (gdp);
   record_global_poke (gdp);
 

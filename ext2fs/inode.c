@@ -186,7 +186,7 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
   di = dino_ref (np->cache_id);
   if (ext4_metadata_csum)
     {
-      err = ext4_check_inode (np, di);
+      err = ext4_check_inode (np, di, ctx);
       if (err)
 	goto invalid_inode;
     }
@@ -423,6 +423,7 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
     np->allocsize = 0;
 
   if (!np->dn_stat.st_gen
+      && !ext4_metadata_csum
       && !(EXT2_HAS_COMPAT_FEATURE (sblock, EXT3_FEATURE_COMPAT_HAS_JOURNAL)
 	   && np->cache_id == le32toh (sblock->s_journal_inum))
       && !diskfs_check_readonly ())
@@ -468,7 +469,7 @@ check_high_bits (struct node *np, long l)
 error_t
 diskfs_validate_owner_change (struct node *np, uid_t uid)
 {
-  return check_high_bits (np, uid);
+  return ext4_metadata_csum ? 0 : check_high_bits (np, uid);
 }
 
 /* Return 0 if NP's group can be changed to GID; otherwise return an error
@@ -476,7 +477,7 @@ diskfs_validate_owner_change (struct node *np, uid_t uid)
 error_t
 diskfs_validate_group_change (struct node *np, gid_t gid)
 {
-  return check_high_bits (np, gid);
+  return ext4_metadata_csum ? 0 : check_high_bits (np, gid);
 }
 
 /* Return 0 if NP's mode can be changed to MODE; otherwise return an error
@@ -512,6 +513,19 @@ diskfs_validate_flags_change (struct node *np, int flags)
     return 0;
 }
 
+void
+ext2_set_inode_blocks (struct ext2_inode *inode, uint64_t sectors)
+{
+  if (ext4_metadata_csum
+      && EXT2_HAS_RO_COMPAT_FEATURE (sblock, EXT4_FEATURE_RO_COMPAT_HUGE_FILE))
+    {
+      if (le32toh (inode->i_flags) & EXT4_HUGE_FILE_FL)
+	sectors >>= log2_stat_blocks_per_fs_block;
+      inode->osd2.linux2.l_i_blocks_high = htole16 (sectors >> 32);
+    }
+  inode->i_blocks = htole32 (sectors);
+}
+
 /* Writes everything from NP's inode to the disk image, and returns a pointer
    to it, or NULL if nothing need be done.  */
 static struct ext2_inode *
@@ -562,6 +576,11 @@ write_node (struct node *np)
 	  di->i_gid_high = htole16 (st->st_gid >> 16);
 	  di->i_author = htole32 (st->st_author);
 	}
+      else if (ext4_metadata_csum)
+	{
+	  di->osd2.linux2.l_i_uid_high = htole16 (st->st_uid >> 16);
+	  di->osd2.linux2.l_i_gid_high = htole16 (st->st_gid >> 16);
+	}
       else
 	/* No hurd extensions should be turned on.  */
 	{
@@ -581,16 +600,19 @@ write_node (struct node *np)
 	  struct ext2_inode_extra *di_extra =
 	      (struct ext2_inode_extra *) ((char *) di + EXT2_GOOD_OLD_INODE_SIZE);
 
-          if (le16toh (di_extra->i_extra_isize) < EXT2_INODE_EXTRA_TIME_SIZE)
+          if (!ext4_metadata_csum
+	      && le16toh (di_extra->i_extra_isize) < EXT2_INODE_EXTRA_TIME_SIZE)
             di_extra->i_extra_isize = htole16 (EXT2_INODE_EXTRA_TIME_SIZE);
 
-          di_extra->i_checksum_hi = 0;
-	  di_extra->i_atime_extra = htole32 (ext2_encode_extra_time (st->st_atim.tv_sec,
-                                                                    st->st_atim.tv_nsec));
-	  di_extra->i_mtime_extra = htole32 (ext2_encode_extra_time (st->st_mtim.tv_sec,
-                                                                    st->st_mtim.tv_nsec));
-	  di_extra->i_ctime_extra = htole32 (ext2_encode_extra_time (st->st_ctim.tv_sec,
-                                                                    st->st_ctim.tv_nsec));
+	  if (le16toh (di_extra->i_extra_isize) >= EXT2_INODE_EXTRA_TIME_SIZE)
+	    {
+	      di_extra->i_atime_extra = htole32 (ext2_encode_extra_time (st->st_atim.tv_sec,
+								      st->st_atim.tv_nsec));
+	      di_extra->i_mtime_extra = htole32 (ext2_encode_extra_time (st->st_mtim.tv_sec,
+								      st->st_mtim.tv_nsec));
+	      di_extra->i_ctime_extra = htole32 (ext2_encode_extra_time (st->st_ctim.tv_sec,
+								      st->st_ctim.tv_nsec));
+	    }
 	}
       /* Convert generic flags in ST->st_flags to ext2-specific flags in DI
          (but don't mess with ext2 flags we don't know about).  The original
@@ -625,14 +647,30 @@ write_node (struct node *np)
 	  if (sizeof (off_t) >= 8 && !S_ISDIR (st->st_mode))
 	    /* 64bit file size */
 	    di->i_size_high = htole32 (st->st_size >> 32);
-	  di->i_blocks = htole32 (st->st_blocks);
+	  ext2_set_inode_blocks (di, st->st_blocks);
 	}
 
       if (S_ISCHR(st->st_mode) || S_ISBLK(st->st_mode))
-	di->i_block[0] = htole32 (st->st_rdev);
+	{
+	  if (ext4_metadata_csum)
+	    {
+	      uint32_t major = gnu_dev_major (st->st_rdev);
+	      uint32_t minor = gnu_dev_minor (st->st_rdev);
+	      memset (di->i_block, 0, sizeof di->i_block);
+	      if (major < 256 && minor < 256)
+		di->i_block[0] = htole32 ((major << 8) | minor);
+	      else
+		di->i_block[1] = htole32 ((major << 8) | (minor & 0xff)
+					 | ((minor & 0xfff00) << 12));
+	    }
+	  else
+	    di->i_block[0] = htole32 (st->st_rdev);
+	}
       else
 	memcpy (di->i_block, diskfs_node_disknode (np)->info.i_data,
 		EXT2_N_BLOCKS * sizeof di->i_block[0]);
+      if (ext4_metadata_csum)
+	info->i_checksum_seed = ext4_update_inode_checksum (di, np->cache_id);
       diskfs_end_catch_exception ();
       np->dn_stat_dirty = 0;
 

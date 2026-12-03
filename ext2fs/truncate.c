@@ -78,7 +78,7 @@ free_block_run_add (struct free_block_run *fbr, block_t block)
 static inline void
 free_block_run_free_ptr (struct free_block_run *fbr, block_t *p)
 {
-  block_t block = *p;
+  block_t block = le32toh (*p);
   if (block)
     {
       *p = 0;
@@ -124,11 +124,12 @@ trunc_indirect (struct node *node, block_t end,
 {
   diskfs_transaction_t *txn = journal_thread_transaction ();
 
-  if (*p)
+  block_t block = le32toh (*p);
+  if (block)
     {
       unsigned index;
       int modified = 0, all_freed = 1;
-      block_t *ind_bh = (block_t *) disk_cache_block_ref (*p);
+      block_t *ind_bh = disk_cache_block_ref (block);
       /* The entry that holds END: it is truncated in part, and the ones
 	 after it are freed.  */
       unsigned first = end < offset ? 0 : (end - offset) / span;
@@ -144,7 +145,7 @@ trunc_indirect (struct node *node, block_t end,
       for (index = first; index < addr_per_block; index++)
 	if (ind_bh[index] && offset + index * span >= end)
 	  {
-	    journal_get_write_access (txn, *p);
+	    journal_get_write_access (txn, block);
 	    break;
 	  }
 
@@ -160,11 +161,8 @@ trunc_indirect (struct node *node, block_t end,
 
       if (first == 0 && all_freed)
 	{
-	  pager_flush_some (diskfs_disk_pager,
-			    bptr_index (ind_bh) << log2_block_size,
-			    block_size, 1);
+	  flush_global_ptr (ind_bh, 1);
 	  free_block_run_free_ptr (fbr, p);
-	  disk_cache_block_deref (ind_bh);
 	}
       else if (modified)
 	record_indir_poke (node, ind_bh);
@@ -306,24 +304,20 @@ enable_delayed_copies (struct node *node)
 
 /* ---------------------------------------------------------------- */
 
-/* The user must define this function.  Truncate locked node NODE to be SIZE
-   bytes long.  (If NODE is already less than or equal to SIZE bytes
-   long, do nothing.)  If this is a symlink (and diskfs_shortcut_symlink
-   is set) then this should clear the symlink, even if
-   diskfs_create_symlink_hook stores the link target elsewhere.  */
-error_t
-diskfs_truncate (struct node *node, off_t length)
+static error_t
+truncate_node (struct node *node, off_t length, int orphan)
 {
   error_t err;
   off_t offset;
+  int extents = diskfs_node_disknode (node)->info.i_flags & EXT4_EXTENTS_FL;
 
   diskfs_check_readonly ();
   assert_backtrace (!diskfs_readonly);
 
-  if (length >= node->dn_stat.st_size)
+  if (!orphan && length >= node->dn_stat.st_size)
     return 0;
 
-  if (! node->dn_stat.st_blocks
+  if (!extents && !node->dn_stat.st_blocks
       && !S_ISREG (node->dn_stat.st_mode)
       && !S_ISDIR (node->dn_stat.st_mode))
     /* There aren't really any blocks allocated, so just frob the size.  This
@@ -359,10 +353,20 @@ diskfs_truncate (struct node *node, off_t length)
   offset = length & (block_size - 1);
   if (offset > 0)
     {
-      diskfs_node_rdwr (node, (void *)zeroblock, length, block_size - offset,
-			1, 0, 0);
-      /* Make sure that really happens to avoid leaks.  */
-      diskfs_file_update (node, 1);
+      block_t disk_block;
+      error_t mapping = orphan ? ext2_getblk (node, boffs_block (length), 0,
+					      &disk_block) : 0;
+      if (mapping && mapping != EINVAL)
+	return mapping;
+      if (!mapping)
+	{
+	  err = diskfs_node_rdwr (node, (void *)zeroblock, length,
+				 block_size - offset, 1, 0, 0);
+	  if (err && orphan)
+	    return err;
+	  /* Make sure that really happens to avoid leaks.  */
+	  diskfs_file_update (node, 1);
+	}
     }
 
   force_delayed_copies (node, length);
@@ -373,37 +377,44 @@ diskfs_truncate (struct node *node, off_t length)
 
   /* Update the size on disk; fsck will finish freeing blocks if necessary
      should we crash. */
-  node->dn_stat.st_size = length;
-  node->dn_set_mtime = 1;
-  node->dn_set_ctime = 1;
-  diskfs_node_update (node, diskfs_synchronous);
+  if (!extents)
+    {
+      node->dn_stat.st_size = length;
+      node->dn_set_mtime = 1;
+      node->dn_set_ctime = 1;
+      diskfs_node_update (node, diskfs_synchronous);
+    }
 
   err = diskfs_catch_exception ();
   if (!err)
     {
-      block_t end = boffs_block (round_block (length)), offs;
-      block_t *bptrs = diskfs_node_disknode (node)->info.i_data;
-      struct free_block_run fbr;
+      if (extents)
+	err = ext4_truncate_extents (node, (uint64_t) round_block (length)
+				    >> log2_block_size);
+      else
+	{
+	  block_t end = boffs_block (round_block (length)), offs;
+	  block_t *bptrs = diskfs_node_disknode (node)->info.i_data;
+	  struct free_block_run fbr;
 
-      free_block_run_init (&fbr, node);
+	  free_block_run_init (&fbr, node);
+	  trunc_direct (node, end, &fbr);
+	  offs = EXT2_NDIR_BLOCKS;
+	  trunc_single_indirect (node, end, bptrs + EXT2_IND_BLOCK, offs, &fbr);
+	  offs += addr_per_block;
+	  trunc_double_indirect (node, end, bptrs + EXT2_DIND_BLOCK, offs, &fbr);
+	  offs += addr_per_block * addr_per_block;
+	  trunc_triple_indirect (node, end, bptrs + EXT2_TIND_BLOCK, offs, &fbr);
+	  free_block_run_finish (&fbr);
+	}
 
-      trunc_direct (node, end, &fbr);
-
-      offs = EXT2_NDIR_BLOCKS;
-      trunc_single_indirect (node, end, bptrs + EXT2_IND_BLOCK, offs, &fbr);
-      offs += addr_per_block;
-      trunc_double_indirect (node, end, bptrs + EXT2_DIND_BLOCK, offs, &fbr);
-      offs += addr_per_block * addr_per_block;
-      trunc_triple_indirect (node, end, bptrs + EXT2_TIND_BLOCK, offs, &fbr);
-
-      free_block_run_finish (&fbr);
-
-      node->allocsize = round_block (length);
-
-      /* Set our last_page_partially_writable to a pessimistic state -- it
-	 won't hurt if is wrong.  */
-      diskfs_node_disknode (node)->last_page_partially_writable =
-		trunc_page (node->allocsize) != node->allocsize;
+      if (!err)
+	{
+	  node->dn_stat.st_size = length;
+	  node->allocsize = round_block (length);
+	  diskfs_node_disknode (node)->last_page_partially_writable =
+	    trunc_page (node->allocsize) != node->allocsize;
+	}
 
       diskfs_end_catch_exception ();
     }
@@ -420,4 +431,18 @@ diskfs_truncate (struct node *node, off_t length)
   /* This informs the journal about the changes. */
   diskfs_node_update (node, diskfs_synchronous);
   return err;
+}
+
+/* Truncate locked NODE on behalf of libdiskfs.  */
+error_t
+diskfs_truncate (struct node *node, off_t length)
+{
+  return truncate_node (node, length, 0);
+}
+
+/* Recovery may find blocks past the already persisted EOF.  */
+error_t
+ext2_truncate_orphan (struct node *node, off_t length)
+{
+  return truncate_node (node, length, 1);
 }

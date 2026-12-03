@@ -294,11 +294,18 @@ file_pager_read_page (struct node *node, vm_offset_t page,
     err = do_pending_reads();
 
   if (!err && ext4_metadata_csum && S_ISDIR (node->dn_stat.st_mode))
-    {
-      err = ext4_check_directory_block (node, *buf, page_start);
-      if (err)
-	free_page_buf (*buf);
-    }
+    for (size_t offset = 0;
+	 offset < offs && page_start + offset < node->dn_stat.st_size;
+	 offset += block_size)
+      {
+	err = ext4_check_directory_block (node, *buf + offset,
+					 page_start + offset);
+	if (err)
+	  {
+	    free_page_buf (*buf);
+	    break;
+	  }
+      }
 
   if (!err && partial && !*writelock)
     diskfs_node_disknode (node)->last_page_partially_writable = 1;
@@ -590,12 +597,11 @@ disk_pager_read_page (vm_offset_t page, void **buf, int *writelock)
 {
   error_t err;
   size_t length = vm_page_size, read = 0;
-  store_offset_t offset = page, dev_end = store->size;
-  int index = offset >> log2_block_size;
+  store_offset_t offset, dev_end = boffs (le32toh (sblock->s_blocks_count));
+  int index = page / vm_page_size;
 
   pthread_mutex_lock (&disk_cache_lock);
-  offset = ((store_offset_t) disk_cache_info[index].block << log2_block_size)
-    + offset % block_size;
+  offset = boffs (disk_cache_info[index].block);
   disk_cache_info[index].flags |= DC_INCORE;
   disk_cache_info[index].flags &=~ DC_UNTOUCHED;
 #ifdef DEBUG_DISK_CACHE
@@ -627,13 +633,12 @@ disk_pager_write_page (vm_offset_t page, void *buf)
 {
   error_t err = 0;
   size_t length = vm_page_size, amount;
-  store_offset_t offset = page, dev_end = store->size;
-  int index = offset >> log2_block_size;
+  store_offset_t offset, dev_end = boffs (le32toh (sblock->s_blocks_count));
+  int index = page / vm_page_size;
 
   pthread_mutex_lock (&disk_cache_lock);
   assert_backtrace (disk_cache_info[index].block != DC_NO_BLOCK);
-  offset = ((store_offset_t) disk_cache_info[index].block << log2_block_size)
-    + offset % block_size;
+  offset = boffs (disk_cache_info[index].block);
 #ifdef DEBUG_DISK_CACHE			/* Not strictly needed.  */
   assert_backtrace ((disk_cache_info[index].last_read ^ DISK_CACHE_LAST_READ_XOR)
 	  == disk_cache_info[index].last_read_xor);
@@ -697,7 +702,7 @@ disk_pager_write_page (vm_offset_t page, void *buf)
 static void
 disk_pager_notify_evict (vm_offset_t page)
 {
-  unsigned long index = page >> log2_block_size;
+  unsigned long index = page / vm_page_size;
 
   ext2_debug ("(block %lu)", index);
 
@@ -1049,9 +1054,9 @@ pager_dropweak (struct user_pager_info *upi)
 /* Cached blocks from disk.  */
 void *disk_cache;
 
-/* DISK_CACHE size in bytes and blocks.  */
+/* DISK_CACHE size in bytes and pages.  */
 store_offset_t disk_cache_size;
-int disk_cache_blocks;
+static int disk_cache_pages;
 
 /* block num --> pointer to in-memory block */
 hurd_ihash_t disk_cache_bptr;
@@ -1081,6 +1086,7 @@ disk_cache_info_free_pop (void)
 	{
 	  disk_cache_info_free = p->next;
 	  p->next = NULL;
+	  p->flags &= ~DC_ON_FREE_LIST;
 	}
       pthread_mutex_unlock (&disk_cache_info_free_lock);
     }
@@ -1093,10 +1099,11 @@ static void
 disk_cache_info_free_push (struct disk_cache_info *p)
 {
   pthread_mutex_lock (&disk_cache_info_free_lock);
-  if (! p->next)
+  if (!(p->flags & DC_ON_FREE_LIST))
     {
       p->next = disk_cache_info_free;
       disk_cache_info_free = p;
+      p->flags |= DC_ON_FREE_LIST;
     }
   pthread_mutex_unlock (&disk_cache_info_free_lock);
 }
@@ -1105,10 +1112,6 @@ disk_cache_info_free_push (struct disk_cache_info *p)
 static void
 disk_cache_init (void)
 {
-  if (block_size != vm_page_size)
-    ext2_panic ("Block size %u != vm_page_size %lu",
-		block_size, (unsigned long)vm_page_size);
-
   pthread_mutex_init (&disk_cache_lock, NULL);
   pthread_cond_init (&disk_cache_reassociation, NULL);
   pthread_mutex_init (&disk_cache_info_free_lock, NULL);
@@ -1118,37 +1121,37 @@ disk_cache_init (void)
     ext2_panic ("Can't allocate memory for disk_pager_bptr");
 
   /* Allocate space for disk cache blocks' info.  */
-  disk_cache_info = malloc ((sizeof *disk_cache_info) * disk_cache_blocks);
+  disk_cache_info = malloc ((sizeof *disk_cache_info) * disk_cache_pages);
   if (!disk_cache_info)
     ext2_panic ("Cannot allocate space for disk cache info");
 
   /* Initialize disk_cache_info.  Start with the last entry so that
      the first ends up at the front of the free list.  This keeps the
      assertions at the end of this function happy.  */
-  for (int i = disk_cache_blocks - 1; i >= 0; i--)
+  for (int index = disk_cache_pages - 1; index >= 0; index--)
     {
-      disk_cache_info[i].block = DC_NO_BLOCK;
-      disk_cache_info[i].flags = 0;
-      disk_cache_info[i].ref_count = 0;
-      disk_cache_info[i].next = NULL;
-      disk_cache_info_free_push (&disk_cache_info[i]);
+      disk_cache_info[index].block = DC_NO_BLOCK;
+      disk_cache_info[index].flags = 0;
+      disk_cache_info[index].ref_count = 0;
+      disk_cache_info[index].next = NULL;
+      disk_cache_info_free_push (&disk_cache_info[index]);
 #ifdef DEBUG_DISK_CACHE
-      disk_cache_info[i].last_read = DC_NO_BLOCK;
-      disk_cache_info[i].last_read_xor
+      disk_cache_info[index].last_read = DC_NO_BLOCK;
+      disk_cache_info[index].last_read_xor
 	= DC_NO_BLOCK ^ DISK_CACHE_LAST_READ_XOR;
 #endif
     }
 
   /* Map the superblock and the block group descriptors.  */
-  block_t fixed_first = boffs_block (SBLOCK_OFFS);
-  block_t fixed_last = group_desc_block_end - 1;
-  ext2_debug ("%u-%u\n", fixed_first, fixed_last);
-  assert_backtrace (fixed_last - fixed_first + 1 <= (block_t)disk_cache_blocks + 3);
-  for (block_t i = fixed_first; i <= fixed_last; i++)
+  off_t fixed_first = trunc_page (SBLOCK_OFFS);
+  off_t fixed_end = round_page (boffs (group_desc_block_end));
+  assert_backtrace (fixed_end - fixed_first <= disk_cache_size);
+  for (off_t offset = fixed_first; offset < fixed_end; offset += vm_page_size)
     {
-      disk_cache_block_ref (i);
-      assert_backtrace (disk_cache_info[i-fixed_first].block == i);
-      disk_cache_info[i-fixed_first].flags |= DC_FIXED;
+      void *ptr = disk_cache_block_ref (boffs_block (offset));
+      int index = bptr_index (ptr);
+      assert_backtrace (index == (offset - fixed_first) / vm_page_size);
+      disk_cache_info[index].flags |= DC_FIXED;
     }
   disk_cache_initialized = 1;
 }
@@ -1170,7 +1173,7 @@ disk_cache_return_unused (void)
   /* Return unused pages that are in core.  */
   int pending_begin = -1, pending_end = -1;
   pthread_mutex_lock (&disk_cache_lock);
-  for (index = 0; index < disk_cache_blocks; index++)
+  for (index = 0; index < disk_cache_pages; index++)
     if (! (disk_cache_info[index].flags & (DC_DONT_REUSE & ~DC_INCORE))
 	&& ! disk_cache_info[index].ref_count)
       {
@@ -1218,9 +1221,10 @@ void *
 disk_cache_block_ref_mapped (block_t block)
 {
   void *ptr;
+  block_t page_block = disk_page_block (block);
 
   pthread_mutex_lock (&disk_cache_lock);
-  ptr = hurd_ihash_find (disk_cache_bptr, block);
+  ptr = hurd_ihash_find (disk_cache_bptr, page_block);
   if (ptr)
     {
       int index = bptr_index (ptr);
@@ -1233,6 +1237,7 @@ disk_cache_block_ref_mapped (block_t block)
 	  assert_backtrace (disk_cache_info[index].ref_count + 1
 			    > disk_cache_info[index].ref_count);
 	  disk_cache_info[index].ref_count++;
+	  ptr += boffs (block - page_block);
 	}
     }
   pthread_mutex_unlock (&disk_cache_lock);
@@ -1247,6 +1252,8 @@ disk_cache_block_ref (block_t block)
   int index;
   void *bptr;
   hurd_ihash_locp_t slot;
+  block_t page_block = disk_page_block (block);
+  off_t within_page = boffs (block - page_block);
 
   /* Trap trying to map superblock, block group descriptor table, or beyond the end */
   if (disk_cache_initialized)
@@ -1258,7 +1265,7 @@ disk_cache_block_ref (block_t block)
 retry_ref:
   pthread_mutex_lock (&disk_cache_lock);
 
-  bptr = hurd_ihash_locp_find (disk_cache_bptr, block, &slot);
+  bptr = hurd_ihash_locp_find (disk_cache_bptr, page_block, &slot);
   if (bptr)
     /* Already mapped.  */
     {
@@ -1290,7 +1297,7 @@ retry_ref:
 
       pthread_mutex_unlock (&disk_cache_lock);
 
-      return bptr;
+      return bptr + within_page;
     }
 
   /* Search for a block that is not in core and is not referenced.  */
@@ -1301,8 +1308,6 @@ retry_ref:
     /* No place is found.  Try to release some blocks and try
        again.  */
     {
-      ext2_debug ("flush %u -> %d", disk_cache_info[index].block, index);
-
       pthread_mutex_unlock (&disk_cache_lock);
 
       disk_cache_return_unused ();
@@ -1314,7 +1319,7 @@ retry_ref:
   index = info - disk_cache_info;
 
   /* Calculate pointer to data.  */
-  bptr = (char *)disk_cache + (index << log2_block_size);
+  bptr = (char *)disk_cache + index * vm_page_size;
   ext2_debug ("map %u -> %d (%p)", block, index, bptr);
 
   /* This pager_return_some is used only to set PM_FORCEREAD for the
@@ -1332,7 +1337,7 @@ retry_ref:
      while we have unlocked disk_cache_lock?  If so, environment has
      changed and we have to restart operation.  */
   if ((! (disk_cache_info[index].flags & DC_UNTOUCHED))
-      || hurd_ihash_find (disk_cache_bptr, block))
+      || hurd_ihash_find (disk_cache_bptr, page_block))
     {
       pthread_mutex_unlock (&disk_cache_lock);
       goto retry_ref;
@@ -1360,13 +1365,13 @@ retry_ref:
   /* Re-associate.  */
 
   /* New association.  */
-  if (hurd_ihash_locp_add (disk_cache_bptr, slot, block, bptr))
+  if (hurd_ihash_locp_add (disk_cache_bptr, slot, page_block, bptr))
     ext2_panic ("Couldn't hurd_ihash_locp_add new disk block");
   if (disk_cache_info[index].block != DC_NO_BLOCK)
     /* Remove old association.  */
     hurd_ihash_remove (disk_cache_bptr, disk_cache_info[index].block);
   assert_backtrace (! (disk_cache_info[index].flags & DC_DONT_REUSE & ~DC_UNTOUCHED));
-  disk_cache_info[index].block = block;
+  disk_cache_info[index].block = page_block;
   assert_backtrace (! disk_cache_info[index].ref_count);
   disk_cache_info[index].ref_count = 1;
 
@@ -1382,10 +1387,11 @@ retry_ref:
     /* It's not read.  */
     {
       /* Remove newly created association.  */
-      hurd_ihash_remove (disk_cache_bptr, block);
+      hurd_ihash_remove (disk_cache_bptr, page_block);
       disk_cache_info[index].block = DC_NO_BLOCK;
       disk_cache_info[index].flags &=~ DC_UNTOUCHED;
       disk_cache_info[index].ref_count = 0;
+      pthread_cond_broadcast (&disk_cache_reassociation);
       pthread_mutex_unlock (&disk_cache_lock);
 
       /* Prepare next time association of this page to succeed.  */
@@ -1405,7 +1411,7 @@ retry_ref:
   pthread_mutex_unlock (&disk_cache_lock);
 
   ext2_debug ("(%u) = %p", block, bptr);
-  return bptr;
+  return bptr + within_page;
 }
 
 void
@@ -1432,7 +1438,7 @@ _disk_cache_block_deref (void *ptr)
 {
   int index;
 
-  assert_backtrace (disk_cache <= ptr && ptr <= disk_cache + disk_cache_size);
+  assert_backtrace (disk_cache <= ptr && ptr < disk_cache + disk_cache_size);
 
   pthread_mutex_lock (&disk_cache_lock);
   index = bptr_index (ptr);
@@ -1457,7 +1463,7 @@ disk_cache_block_is_ref (block_t block)
   void *ptr;
 
   pthread_mutex_lock (&disk_cache_lock);
-  ptr = hurd_ihash_find (disk_cache_bptr, block);
+  ptr = hurd_ihash_find (disk_cache_bptr, disk_page_block (block));
   if (ptr == NULL)
     ref = 0;
   else				/* XXX: Should check for DC_UNTOUCHED too.  */
@@ -1482,11 +1488,13 @@ create_disk_pager (void)
   if (!disk_pager_bucket)
     ext2_panic ("can't create disk pager bucket: %s", strerror (errno));
   get_hypermetadata ();
-  store_offset_t device_blocks = store->size >> log2_block_size;
-  disk_cache_blocks = DISK_CACHE_BLOCKS;
-  if (device_blocks < disk_cache_blocks)
-    disk_cache_blocks = device_blocks;
-  disk_cache_size = disk_cache_blocks << log2_block_size;
+  if (block_size > vm_page_size)
+    ext2_panic ("Block size %u exceeds vm_page_size %lu",
+		block_size, (unsigned long) vm_page_size);
+  off_t fs_size = boffs (le32toh (sblock->s_blocks_count));
+  off_t fs_pages = (fs_size - 1) / vm_page_size + 1;
+  disk_cache_pages = fs_pages < DISK_CACHE_BLOCKS ? fs_pages : DISK_CACHE_BLOCKS;
+  disk_cache_size = disk_cache_pages * vm_page_size;
   diskfs_start_disk_pager (upi, disk_pager_bucket, MAY_CACHE, 1,
 			   disk_cache_size, &disk_cache);
   disk_cache_init ();

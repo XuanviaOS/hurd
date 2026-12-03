@@ -159,6 +159,10 @@ struct ext4_group_desc
 	__u32 bg_reserved;
 };
 
+#define EXT4_BG_INODE_UNINIT 0x0001
+#define EXT4_BG_BLOCK_UNINIT 0x0002
+#define EXT4_BG_INODE_ZEROED 0x0004
+
 /*
  * Macro-instructions used to manage group descriptors
  */
@@ -471,7 +475,8 @@ struct ext2_super_block {
 	__u32	s_blocks_count_hi;
 	__u32	s_r_blocks_count_hi;
 	__u32	s_free_blocks_count_hi;
-	__u8	s_unused_to_checksum_type[0x175 - 0x15c];
+	__u8	s_unused_to_log_groups_per_flex[0x174 - 0x15c];
+	__u8	s_log_groups_per_flex;
 	__u8	s_checksum_type;
 	__u8	s_unused_to_checksum_seed[0x270 - 0x176];
 	__u32	s_checksum_seed;

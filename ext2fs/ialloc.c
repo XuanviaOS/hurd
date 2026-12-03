@@ -66,7 +66,10 @@ diskfs_free_node (struct node *np, mode_t old_mode)
 
   ext2_debug ("freeing inode %u", inum);
 
-  ext2_free_xattr_block (np);
+  error_t err = ext2_free_xattr_block (np);
+  if (ext4_metadata_csum && err && err != EOPNOTSUPP)
+    ext2_panic ("cannot free xattrs for ext4 inode %" PRIu64 ": %s",
+		inum, strerror (err));
 
   pthread_spin_lock (&global_lock);
 
@@ -83,21 +86,24 @@ diskfs_free_node (struct node *np, mode_t old_mode)
   gdp = group_desc (block_group);
   gdp_block = boffs_block (bptr_offs (gdp));
   gdp_bitmap_blk = le32toh (gdp->bg_inode_bitmap);
-  bh = disk_cache_block_ref (gdp_bitmap_blk);
+  bh = ext2_allocation_bitmap (block_group, gdp, 1, 0);
+  if (!bh)
+    ext2_panic ("cannot free inode with an invalid bitmap in group %lu", block_group);
 
   /* XXX TODO: Called under global_lock; see ext2_free_blocks.  */
-  journal_get_write_access (txn, gdp_bitmap_blk);
-  journal_get_write_access (txn, gdp_block);
+  if (journal_get_write_access (txn, gdp_bitmap_blk)
+      || journal_get_write_access (txn, gdp_block))
+    ext2_panic ("cannot journal inode bitmap and descriptor for group %lu", block_group);
   if (!clear_bit (bit, bh))
     ext2_warning ("bit already cleared for inode %" PRIu64, inum);
   else
     {
-      disk_cache_block_ref_ptr (bh);
-      record_global_poke (bh);
-
       gdp->bg_free_inodes_count = htole16 (le16toh (gdp->bg_free_inodes_count) + 1);
       if (S_ISDIR (old_mode))
 	gdp->bg_used_dirs_count = htole16 (le16toh (gdp->bg_used_dirs_count) - 1);
+      ext4_update_allocation_bitmap (block_group, gdp, bh, 1);
+      disk_cache_block_ref_ptr (bh);
+      record_global_poke (bh);
       disk_cache_block_ref_ptr (gdp);
       record_global_poke (gdp);
 
@@ -130,6 +136,7 @@ ext2_alloc_inode (ino_t dir_inum, mode_t mode)
   ino_t inum;
   struct ext2_group_desc *gdp;
   struct ext2_group_desc *tmp;
+  uint32_t bit, per_group = le32toh (sblock->s_inodes_per_group);
   diskfs_transaction_t *txn = journal_thread_transaction ();
 
   pthread_spin_lock (&global_lock);
@@ -231,25 +238,17 @@ repeat:
       return 0;
     }
 
-  bh = disk_cache_block_ref (le32toh (gdp->bg_inode_bitmap));
-  if ((inum =
-       find_first_zero_bit ((uint32_t *) bh, le32toh (sblock->s_inodes_per_group)))
-      < le32toh (sblock->s_inodes_per_group))
+  bh = ext2_allocation_bitmap (i, gdp, 1, 1);
+  if (!bh)
     {
-      /* XXX TODO: Called under global_lock; see ext2_free_blocks.  */
-      journal_get_write_access (txn, le32toh (gdp->bg_inode_bitmap));
-      if (set_bit (inum, bh))
-	{
-	  ext2_warning ("bit already set for inode %" PRIu64, inum);
-	  disk_cache_block_deref (bh);
-	  goto repeat;
-	}
-      record_global_poke (bh);
-      bh = NULL;
+      inum = 0;
+      goto sync_out;
     }
-  else
+  bit = find_first_zero_bit ((uint32_t *) bh, per_group);
+  if (bit >= per_group)
     {
       disk_cache_block_deref (bh);
+      bh = NULL;
       if (le16toh (gdp->bg_free_inodes_count) != 0)
 	{
 	  ext2_error ("free inodes count corrupted in group %d", i);
@@ -259,24 +258,43 @@ repeat:
       goto repeat;
     }
 
-  inum += i * le32toh (sblock->s_inodes_per_group) + 1;
+  inum = (uint64_t) i * per_group + bit + 1;
   if (inum < EXT2_FIRST_INO (sblock) || inum > le32toh (sblock->s_inodes_count))
     {
       ext2_error ("reserved inode or inode > inodes count - "
 		  "block_group = %d,inode=%" PRIu64, i, inum);
-      inum = 0;
-      goto sync_out;
+      goto allocation_failed;
     }
 
-  journal_get_write_access (txn, boffs_block (bptr_offs (gdp)));
+  if (journal_get_write_access (txn, le32toh (gdp->bg_inode_bitmap))
+      || journal_get_write_access (txn, bptr_block (gdp)))
+    goto allocation_failed;
+  if (set_bit (bit, bh))
+    {
+      ext2_warning ("bit already set for inode %" PRIu64, inum);
+      disk_cache_block_deref (bh);
+      bh = NULL;
+      goto repeat;
+    }
+  if (ext4_metadata_csum && le16toh (gdp->bg_itable_unused) > per_group - bit - 1)
+    gdp->bg_itable_unused = htole16 (per_group - bit - 1);
   gdp->bg_free_inodes_count = htole16 (le16toh (gdp->bg_free_inodes_count) - 1);
   if (S_ISDIR (mode))
     gdp->bg_used_dirs_count = htole16 (le16toh (gdp->bg_used_dirs_count) + 1);
+  ext4_update_allocation_bitmap (i, gdp, bh, 1);
+  record_global_poke (bh);
+  bh = NULL;
   disk_cache_block_ref_ptr (gdp);
   record_global_poke (gdp);
 
   sblock->s_free_inodes_count = htole32( le32toh(sblock->s_free_inodes_count) - 1);
   sblock_dirty = 1;
+  goto sync_out;
+
+ allocation_failed:
+  disk_cache_block_deref (bh);
+  bh = NULL;
+  inum = 0;
 
  sync_out:
   assert_backtrace (bh == NULL);
@@ -296,6 +314,16 @@ repeat:
 
       journal_get_write_access (txn, block);
       memset (di, 0, EXT2_INODE_SIZE (sblock));
+      if (ext4_metadata_csum)
+	{
+	  if (global_inode_size > EXT2_GOOD_OLD_INODE_SIZE)
+	    {
+	      struct ext2_inode_extra *extra =
+		(void *) di + EXT2_GOOD_OLD_INODE_SIZE;
+	      extra->i_extra_isize = htole16 (sizeof *extra);
+	    }
+	  ext4_update_inode_checksum (di, inum);
+	}
       journal_mark_dirty (txn, block);
       dino_deref (di);
     }
@@ -326,7 +354,8 @@ diskfs_alloc_node (struct node *dir, mode_t mode, struct node **node)
   if (inum == 0)
     return ENOSPC;
 
-  err = diskfs_cached_lookup (inum, &np);
+  struct lookup_context context = { .newly_allocated = 1 };
+  err = diskfs_cached_lookup_context (inum, &np, &context);
   if (err)
     return err;
 
@@ -349,6 +378,9 @@ diskfs_alloc_node (struct node *dir, mode_t mode, struct node **node)
   diskfs_node_disknode (np)->info.i_flags =
     ext2_mask_flags(mode,
 	       diskfs_node_disknode (dir)->info.i_flags & EXT2_FL_INHERITED);
+  if ((S_ISREG (mode) || S_ISDIR (mode))
+      && EXT2_HAS_INCOMPAT_FEATURE (sblock, EXT4_FEATURE_INCOMPAT_EXTENTS))
+    ext4_init_extent_root (&diskfs_node_disknode (np)->info);
 
   diskfs_node_disknode (np)->info.i_faddr = 0;
   diskfs_node_disknode (np)->info.i_frag_no = 0;
@@ -378,6 +410,9 @@ diskfs_alloc_node (struct node *dir, mode_t mode, struct node **node)
     next_generation = sex;
   st->st_gen = next_generation;
   pthread_spin_unlock (&generation_lock);
+  if (ext4_metadata_csum)
+    diskfs_node_disknode (np)->info.i_checksum_seed =
+      ext4_inode_checksum_seed (ext4_checksum_seed, inum, htole32 (st->st_gen));
 
   alloc_sync (np);
 

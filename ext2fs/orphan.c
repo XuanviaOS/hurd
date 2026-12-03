@@ -28,6 +28,7 @@
 #include "ext2fs.h"
 #include "journal.h"
 #include "libdiskfs/diskfs.h"
+#include <inttypes.h>
 #include <pthread.h>
 #include <string.h>
 
@@ -91,6 +92,8 @@ diskfs_orphan_add (struct node *np)
   pthread_spin_unlock (&global_lock);
 
   di->i_links_count = 0;
+  if (ext4_metadata_csum)
+    ext4_update_inode_checksum (di, inum);
 
   /* Let the journal know we are done editing. */
   journal_mark_dirty (txn, boffs_block (bptr_offs (di)));
@@ -144,6 +147,8 @@ diskfs_orphan_del (struct node *np)
      We let the journal know we are about to modify the associated block. */
   journal_get_write_access (txn, blocknr);
   my_di->i_dtime = 0;
+  if (ext4_metadata_csum)
+    ext4_update_inode_checksum (my_di, inum);
   /* Done editing. */
   journal_mark_dirty (txn, blocknr);
 
@@ -169,6 +174,8 @@ diskfs_orphan_del (struct node *np)
       /* prev stays on the list; only its i_dtime changes. */
       journal_get_write_access (txn, boffs_block (bptr_offs (prev_di)));
       prev_di->i_dtime = htole32 (my_next);
+      if (ext4_metadata_csum)
+	ext4_update_inode_checksum (prev_di, prev->cache_id);
       journal_mark_dirty (txn, boffs_block (bptr_offs (prev_di)));
       dino_deref (prev_di);
 
@@ -189,15 +196,24 @@ diskfs_orphan_del (struct node *np)
     diskfs_set_hypermetadata (0, 0);
 }
 
+static int
+truncate_recovered_orphan (struct node *np)
+{
+  int linked = np->dn_stat.st_nlink != 0;
+  uint64_t inum = np->cache_id;
+  if (linked && !S_ISREG (np->dn_stat.st_mode))
+    ext2_panic ("unsupported linked orphan inode %" PRIu64, inum);
+  error_t err = ext2_truncate_orphan (np, linked ? np->dn_stat.st_size : 0);
+  if (err)
+    ext2_panic ("cannot truncate orphan inode %" PRIu64 ": %s", inum, strerror (err));
+  return linked;
+}
+
 /* Recover (clean up) the orphan list at mount time.
 
-   Only inodes with nlink == 0 are truncated and freed.  Entries with
-   nlink != 0 (corruption, or ext3-style truncate orphans, which we do
-   not support yet) are just taken off the list and otherwise left alone.
-
-   The on-disk list is untrusted: each inode number is range-checked and
-   the walk is bounded by the total inode count, so a cycle in the chain
-   cannot hang the mount.  */
+   Linked inodes keep their persisted size.  Unlinked inodes are truncated
+   to zero before the last reference is dropped.  Explicit replay verifies
+   the entire chain against the staged journal before any writes.  */
 void
 ext2_recover_orphan_list (void)
 {
@@ -216,9 +232,9 @@ ext2_recover_orphan_list (void)
   if (next_orphan == 0)
     return;
 
-  if (diskfs_readonly)
+  if (diskfs_readonly || !ext2_journal)
     {
-      ext2_warning ("orphan inodes on readonly fs; leaving for fsck");
+      ext2_warning ("orphan inodes without a writable journal; leaving for fsck");
       return;
     }
 
@@ -238,20 +254,9 @@ ext2_recover_orphan_list (void)
     {
       inum = next_orphan;
 
-      /* Validate before touching the disk.  Counting steps (not
-         recoveries) also bounds the nlink != 0 path below.  */
       if (inum < EXT2_FIRST_INO (sblock) || inum > max_inodes
 	  || ++steps > max_inodes)
-	{
-	  ext2_warning ("corrupt or cyclic orphan list (inode %lu); "
-			"aborting recovery", (unsigned long) inum);
-	  /* Break the chain so we don't re-walk garbage on every mount.  */
-	  pthread_spin_lock (&global_lock);
-	  sblock->s_last_orphan = 0;
-	  sblock_dirty = 1;
-	  pthread_spin_unlock (&global_lock);
-	  break;
-	}
+	ext2_panic ("corrupt or cyclic orphan list at inode %lu", (unsigned long) inum);
 
       /* Read the next pointer before lookup/deletion: orphan_del will
          scrub this inode's i_dtime.  */
@@ -262,17 +267,11 @@ ext2_recover_orphan_list (void)
       /* One handle per orphan, taken before the node lock like an RPC's:
 	 orphan_del and the drop in diskfs_nput edit metadata in it.  */
       txn = diskfs_journal_start_transaction ();
-      err = diskfs_cached_lookup (inum, &np);
-      if (err || !np)
-	{
-	  diskfs_journal_stop_transaction (txn);
-	  ext2_warning ("cannot look up orphan inode %lu: %s",
-			(unsigned long) inum,
-			err ? strerror (err) : "not found");
-	  /* We can't safely unlink an inode we can't load.  Leave the
-	     rest of the list, including s_last_orphan, for fsck.  */
-	  break;
-	}
+      struct lookup_context context = { .recovering_orphan = 1 };
+      err = diskfs_cached_lookup_context (inum, &np, &context);
+      if (err)
+	ext2_panic ("cannot look up orphan inode %lu: %s",
+		    (unsigned long) inum, strerror (err));
 
       /* Mock the RAM list state so that diskfs_orphan_del can natively
          update the disk structure and s_last_orphan.  This inode is
@@ -282,28 +281,15 @@ ext2_recover_orphan_list (void)
       diskfs_node_disknode (np)->orphan_next = NULL;
       ram_orphan_head = np;
 
-      if (np->dn_stat.st_nlink != 0)
-	{
-	  /* Not a deleted file, so diskfs_nput would not drop it and
-	     orphan_del would never run.  Unlink it explicitly; this
-	     scrubs i_dtime, advances s_last_orphan and clears the head.  */
-	  ext2_warning ("orphan inode %lu has nlink > 0; unlinking from list",
-			(unsigned long) inum);
-	  diskfs_orphan_del (np);
-	  diskfs_nput (np);
-	  diskfs_journal_stop_transaction (txn);
-	  continue;
-	}
-
-      /* This drops the reference.  Since st_nlink == 0, libdiskfs will
-         truncate the file and call diskfs_orphan_del (np), which
-         advances s_last_orphan and clears the head.  */
+      if (truncate_recovered_orphan (np))
+	diskfs_orphan_del (np);
       diskfs_nput (np);
+      if (ram_orphan_head)
+	ext2_panic ("cannot release orphan inode %lu", (unsigned long) inum);
+      diskfs_journal_set_sync (txn);
       diskfs_journal_stop_transaction (txn);
       count++;
     }
-
-  ram_orphan_head = NULL;
 
   if (count > 0)
     {
@@ -311,6 +297,51 @@ ext2_recover_orphan_list (void)
       diskfs_set_hypermetadata (1, 0);
       ext2_warning ("recovered %d orphan inode(s)", count);
     }
+}
+
+void
+ext2_recover_orphan_file (const struct ext2_orphan_replay *orphans)
+{
+  if (!orphans->count)
+    return;
+  if (!ext2_journal || diskfs_readonly)
+    ext2_panic ("orphan file recovery needs a writable journal");
+
+  const size_t tail = block_size - 2 * sizeof (uint32_t);
+  for (size_t index = 0; index < orphans->count; index++)
+    {
+      const struct ext2_orphan_file_entry *entry = &orphans->entries[index];
+      diskfs_transaction_t *txn = diskfs_journal_start_transaction ();
+      unsigned char *block = disk_cache_block_ref (entry->block);
+      if (ext4_get_le32 (block + entry->offset) != entry->inum
+	  || ext4_crc32c (entry->checksum_seed, block, tail) != ext4_get_le32 (block + tail + 4)
+	  || journal_get_write_access (txn, entry->block))
+	ext2_panic ("cannot journal orphan file block %u", entry->block);
+
+      struct lookup_context context = { .recovering_orphan = 1 };
+      struct node *np;
+      error_t err = diskfs_cached_lookup_context (entry->inum, &np, &context);
+      if (err)
+	ext2_panic ("cannot look up orphan file inode %u: %s", entry->inum, strerror (err));
+      int linked = truncate_recovered_orphan (np);
+      diskfs_nput (np);
+      if (!linked)
+	{
+	  struct ext2_inode *inode = dino_ref (entry->inum);
+	  int live = inode->i_mode != 0;
+	  dino_deref (inode);
+	  if (live)
+	    ext2_panic ("cannot release orphan file inode %u", entry->inum);
+	}
+
+      memset (block + entry->offset, 0, sizeof (uint32_t));
+      uint32_t checksum = htole32 (ext4_crc32c (entry->checksum_seed, block, tail));
+      memcpy (block + tail + 4, &checksum, sizeof checksum);
+      record_global_poke (block);
+      diskfs_journal_set_sync (txn);
+      diskfs_journal_stop_transaction (txn);
+    }
+  ext2_warning ("recovered %zu orphan file inode(s)", orphans->count);
 }
 
 void

@@ -103,6 +103,8 @@ int use_xattr_translator_records = 1;
 
 enum { REPLAY_JOURNAL = 256 };
 static int replay_journal;
+static int readonly_after_replay;
+int ext2_replay_orphans;
 
 /* Ext2fs-specific options.  */
 static const struct argp_option
@@ -215,8 +217,8 @@ diskfs_append_args (char **argz, size_t *argz_len)
 
 static const struct argp_option replay_options[] =
 {
-  {"replay-journal", REPLAY_JOURNAL, 0, 0,
-   "Replay a supported ext3/ext4 journal at startup (requires exclusive store access)"},
+  {"replay-journal", REPLAY_JOURNAL, "readonly", OPTION_ARG_OPTIONAL,
+   "Replay a supported ext3/ext4 journal at startup with exclusive store access; optionally mount read-only afterward"},
   {0}
 };
 
@@ -226,7 +228,13 @@ parse_replay_opt (int key, char *arg, struct argp_state *state)
   if (key != REPLAY_JOURNAL)
     return ARGP_ERR_UNKNOWN;
 
+  if (arg && strcmp (arg, "readonly"))
+    {
+      argp_error (state, "expected --replay-journal or --replay-journal=readonly");
+      return EINVAL;
+    }
   replay_journal = 1;
+  readonly_after_replay = arg != NULL;
   return 0;
 }
 
@@ -269,15 +277,13 @@ ext2_check_journal_log (void)
   if (jnode)
     diskfs_nput (jnode);
 
-  if (EXT2_HAS_INCOMPAT_FEATURE (sblock, EXT3_FEATURE_INCOMPAT_RECOVER))
+  if (EXT2_HAS_INCOMPAT_FEATURE (sblock, EXT3_FEATURE_INCOMPAT_RECOVER)
+      || (sblock->s_last_orphan && !ext2_replay_orphans))
     state = JOURNAL_NEEDS_REPLAY;
-  if (EXT2_HAS_INCOMPAT_FEATURE (sblock, EXT4_FEATURE_INCOMPAT_EXTENTS))
-    {
-      if (state == JOURNAL_NEEDS_REPLAY)
-	ext2_panic ("extent filesystem has an unreadable or unclean journal; "
-		    "check it offline with e2fsck");
-      return;
-    }
+  if (state == JOURNAL_NEEDS_REPLAY
+      && EXT2_HAS_INCOMPAT_FEATURE (sblock, EXT4_FEATURE_INCOMPAT_EXTENTS))
+    ext2_panic ("extent filesystem has an unreadable or unclean journal; "
+		"check it offline with e2fsck");
 
   error_t sync_error = 0;
   int media_readonly = journal_blocks_writes ? journal_saved_hard_readonly
@@ -336,6 +342,7 @@ main (int argc, char **argv)
 {
   error_t err;
   mach_port_t bootstrap;
+  struct ext2_orphan_replay orphans = {};
 
   /* Initialize the diskfs library, parse arguments, and open the store.
      This starts the first diskfs thread for us.  */
@@ -350,9 +357,18 @@ main (int argc, char **argv)
 
   if (replay_journal)
     {
-      err = ext2fs_replay_journal (store);
+      err = ext2fs_replay_journal (store, &orphans);
       if (err)
 	ext2_panic ("journal replay refused: %s", strerror (err));
+      ext2_replay_orphans = orphans.legacy || orphans.count;
+      if (readonly_after_replay && !ext2_replay_orphans)
+	{
+	  err = store_set_flags (store, STORE_READONLY);
+	  if (err)
+	    ext2_panic ("cannot set store read-only after journal replay: %s",
+			strerror (err));
+	  diskfs_readonly = 1;
+	}
     }
 
   /* Map the entire disk. */
@@ -398,6 +414,20 @@ main (int argc, char **argv)
      It won't run unless readonly flag is false. So not for the root
      filesystem and not for the unclean translator.  */
   ext2_recover_orphan_list ();
+  if (ext2_replay_orphans)
+    {
+      if (sblock->s_last_orphan)
+	ext2_panic ("cannot finish journal orphan recovery");
+      ext2_recover_orphan_file (&orphans);
+      ext2_replay_orphans = 0;
+      if (readonly_after_replay)
+	{
+	  err = diskfs_set_readonly (1);
+	  if (err)
+	    ext2_panic ("cannot mount read-only after orphan recovery: %s", strerror (err));
+	}
+    }
+  free (orphans.entries);
 
   /* Now that we are all set up to handle requests, and diskfs_root_node is
      set properly, it is safe to export our fsys control port to the

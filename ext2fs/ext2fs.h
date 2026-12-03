@@ -238,12 +238,12 @@ extern struct store_parsed *store_parsed;
 /* Mapped image of cached blocks of the disk.  */
 extern void *disk_cache;
 extern store_offset_t disk_cache_size;
-extern int disk_cache_blocks;
 
 #define DC_INCORE	0x01	/* Not in core.  */
 #define DC_UNTOUCHED	0x02	/* Not touched by disk_pager_read_paged
 				   or disk_cache_block_ref.  */
 #define DC_FIXED	0x04	/* Must not be re-associated.  */
+#define DC_ON_FREE_LIST 0x08
 
 /* Flags that forbid re-association of page.  DC_UNTOUCHED is included
    because this flag is used only when page is already to be
@@ -269,7 +269,7 @@ struct disk_cache_info
 #endif
 };
 
-/* block num --> pointer to in-memory block */
+/* First filesystem block of a disk page --> mapped page.  */
 extern hurd_ihash_t disk_cache_bptr;
 /* Metadata about cached block. */
 extern struct disk_cache_info *disk_cache_info;
@@ -436,7 +436,8 @@ extern unsigned long next_generation;
 #define boffs_block(offs) ((offs) >> log2_block_size)
 
 /* pointer to in-memory block -> index in disk_cache_info */
-#define bptr_index(ptr) (((char *)ptr - (char *)disk_cache) >> log2_block_size)
+#define bptr_index(ptr) (((char *)ptr - (char *)disk_cache) / vm_page_size)
+#define disk_page_block(block) boffs_block (trunc_page (boffs (block)))
 
 /* Forward declarations for the following functions that are usually
    inlined.  In case inlining is disabled, or inlining is not
@@ -451,12 +452,12 @@ extern off_t bptr_offs (void *ptr);
 EXT2FS_EI char *
 boffs_ptr (off_t offset)
 {
-  block_t block = boffs_block (offset);
+  block_t block = boffs_block (trunc_page (offset));
   pthread_mutex_lock (&disk_cache_lock);
   char *ptr = hurd_ihash_find (disk_cache_bptr, block);
   pthread_mutex_unlock (&disk_cache_lock);
   assert_backtrace (ptr);
-  ptr += offset % block_size;
+  ptr += offset % vm_page_size;
   ext2_debug ("(%lld) = %p", offset, ptr);
   return ptr;
 }
@@ -469,10 +470,9 @@ bptr_offs (void *ptr)
   off_t offset;
   assert_backtrace (mem_offset < disk_cache_size);
   pthread_mutex_lock (&disk_cache_lock);
-  offset = (off_t) disk_cache_info[boffs_block (mem_offset)].block
-    << log2_block_size;
-  assert_backtrace (offset || mem_offset < block_size);
-  offset += mem_offset % block_size;
+  block_t block = disk_cache_info[bptr_index (ptr)].block;
+  assert_backtrace (block != DC_NO_BLOCK);
+  offset = boffs (block) + mem_offset % vm_page_size;
   pthread_mutex_unlock (&disk_cache_lock);
   ext2_debug ("(%p) = %lld", ptr, offset);
   return offset;
@@ -503,13 +503,37 @@ extern int ext4_metadata_csum;
 extern uint32_t ext4_checksum_seed;
 extern uint32_t ext4_crc32c (uint32_t, const void *, size_t);
 extern uint32_t ext4_crc32c_zero (uint32_t, const void *, size_t, size_t, size_t);
+extern uint32_t ext4_superblock_checksum (const struct ext2_super_block *);
 extern uint16_t ext4_get_le16 (const void *);
 extern uint32_t ext4_get_le32 (const void *);
-extern error_t ext4_check_inode (struct node *, const struct ext2_inode *);
+extern uint16_t ext4_group_checksum (uint32_t, uint32_t, size_t,
+				     const struct ext2_group_desc *);
+extern uint32_t ext4_bitmap_checksum (const struct ext2_group_desc *, size_t,
+				     int);
+extern int ext4_group_has_super (const struct ext2_super_block *, uint32_t);
+extern unsigned char *ext2_allocation_bitmap (uint32_t,
+					      struct ext2_group_desc *, int, int);
+extern void ext4_update_allocation_bitmap (uint32_t, struct ext2_group_desc *,
+					   const unsigned char *, int);
+struct lookup_context
+{
+  int newly_allocated;
+  int recovering_orphan;
+};
+
+extern error_t ext4_check_inode (struct node *, const struct ext2_inode *,
+				const struct lookup_context *);
+extern error_t ext4_check_inode_checksum (const struct ext2_inode *, size_t,
+					 uint32_t, uint32_t, uint32_t *);
+extern uint32_t ext4_inode_checksum_seed (uint32_t, uint32_t, uint32_t);
+extern uint32_t ext4_update_inode_checksum (struct ext2_inode *, uint32_t);
+extern void ext2_set_inode_blocks (struct ext2_inode *, uint64_t);
 extern error_t ext4_read_xattrs (const struct ext2_inode *, const char *,
 				char *, size_t *);
 extern error_t ext4_check_directory_block (struct node *, const void *,
 					  vm_offset_t);
+#define EXT4_DIR_TAIL_SIZE 12
+extern void ext4_update_directory_block (struct node *, void *);
 
 /* Forward declarations for the following functions that are usually
    inlined.  In case inlining is disabled, or inlining is not
@@ -561,6 +585,8 @@ void write_all_disknodes (void);
 
 /* Recover (clean up) the orphan inode list at mount time. */
 void ext2_recover_orphan_list (void);
+extern int ext2_replay_orphans;
+error_t ext2_truncate_orphan (struct node *node, off_t length);
 
 /* ---------------------------------------------------------------- */
 
@@ -640,9 +666,9 @@ sync_global_ptr (void *ptr, int wait)
   journal_mark_dirty_current (block);
   ext2_debug ("(%p -> %u)", ptr, block);
   global_block_modified (block);
-  _disk_cache_block_deref (block_ptr);
   pager_sync_some (diskfs_disk_pager,
-		   block_ptr - disk_cache, block_size, wait);
+		   trunc_page (block_ptr - disk_cache), vm_page_size, wait);
+  _disk_cache_block_deref (block_ptr);
 }
 
 /* This drops data of non-file block.  */
@@ -651,11 +677,13 @@ flush_global_ptr (void *ptr, int wait)
 {
   block_t block = boffs_block (bptr_offs (ptr));
   void *block_ptr = bptr (block);
+  vm_offset_t offset = trunc_page (block_ptr - disk_cache);
   ext2_debug ("(%p -> %u)", ptr, block);
+  if (block_size < vm_page_size)
+    pager_return_some (diskfs_disk_pager, offset, vm_page_size, wait);
+  else
+    pager_flush_some (diskfs_disk_pager, offset, vm_page_size, wait);
   _disk_cache_block_deref (block_ptr);
-  pager_flush_some (diskfs_disk_pager,
-		    block_ptr - disk_cache, block_size, wait);
-
 }
 
 /* This records a modification to one of a file's indirect blocks.  */
@@ -741,6 +769,8 @@ void ext2_discard_prealloc (struct node *node);
    If there is no such block yet, but CREATE is true, then it is created,
    otherwise EINVAL is returned.  */
 error_t ext2_getblk (struct node *node, block_t block, int create, block_t *disk_block);
+void ext4_init_extent_root (struct ext2_inode_info *info);
+error_t ext4_truncate_extents (struct node *node, uint64_t end);
 
 block_t ext2_new_block (block_t goal,
 			block_t prealloc_goal,

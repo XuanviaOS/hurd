@@ -33,7 +33,23 @@
 
 #include "ext2fs.h"
 
-error_t ext2fs_replay_journal (struct store *store);
+struct ext2_orphan_file_entry
+{
+  uint32_t inum;
+  block_t block;
+  size_t offset;
+  uint32_t checksum_seed;
+};
+
+struct ext2_orphan_replay
+{
+  struct ext2_orphan_file_entry *entries;
+  size_t count;
+  int legacy;
+};
+
+error_t ext2fs_replay_journal (struct store *store, struct ext2_orphan_replay *orphans);
+void ext2_recover_orphan_file (const struct ext2_orphan_replay *orphans);
 
 #ifndef JOURNAL_DEBUG
 #define JOURNAL_DEBUG 0		/* Set to enable (very chatty) debug messages. */

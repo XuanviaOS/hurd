@@ -28,6 +28,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdbool.h>
 #include <string.h>
 #include <time.h>
 #include <assert-backtrace.h>
@@ -372,6 +373,7 @@ typedef struct journal
   pthread_t j_kjournald;	/* The journal thread, joined when the
 				   journal stops.  */
   int j_kjournald_started;
+  clockid_t j_wait_clock;
   pthread_cond_t j_flusher_wakeup;	/* Cond. var for the kjournald sleep cycle */
   int j_commit_requested;	/* A stop asked kjournald to commit now. */
 
@@ -382,6 +384,9 @@ typedef struct journal
   void *j_descriptor_buf;
   void *j_commit_buf;
   void *j_escape_buf;		/* The log copy of an escaped block.  */
+  uint32_t j_checksum_seed;
+  bool j_checksums;
+  bool j_wide_blocks;
   /* Pre-allocated buffers for (near) zero-allocation journal_get_write_access */
   journal_buffer_t *j_pool_memory;	/* The raw contiguous block */
   journal_buffer_t *j_free_buffers;	/* The linked list head */
@@ -1082,16 +1087,29 @@ journal_revoke_locked (diskfs_transaction_t *txn, block_t block)
 
 /* Revoke records that fit in one revoke block.  */
 static inline uint32_t
-journal_revokes_per_block (void)
+journal_revoke_record_size (const journal_t *journal)
 {
-  return (block_size - sizeof (journal_revoke_header_t)) / sizeof (uint32_t);
+  return journal->j_wide_blocks ? sizeof (uint64_t) : sizeof (uint32_t);
+}
+
+static inline uint32_t
+journal_payload_limit (const journal_t *journal)
+{
+  return block_size - (journal->j_checksums ? sizeof (uint32_t) : 0);
+}
+
+static inline uint32_t
+journal_revokes_per_block (const journal_t *journal)
+{
+  return (journal_payload_limit (journal) - sizeof (journal_revoke_header_t))
+    / journal_revoke_record_size (journal);
 }
 
 /* Revoke blocks needed for TXN's revoke records.  */
 static inline uint32_t
-journal_revoke_blocks (const diskfs_transaction_t *txn)
+journal_revoke_blocks (const journal_t *journal, const diskfs_transaction_t *txn)
 {
-  uint32_t per_block = journal_revokes_per_block ();
+  uint32_t per_block = journal_revokes_per_block (journal);
 
   return (txn->t_revoke_map.size + per_block - 1) / per_block;
 }
@@ -1138,6 +1156,15 @@ journal_free_transaction (journal_t *journal, diskfs_transaction_t *txn)
  * MUST be called with JOURNAL_LOCK held.
  */
 static error_t
+journal_write_superblock (journal_t *journal)
+{
+  journal_superblock_t *jsb = journal->j_sb_buffer;
+  if (journal->j_checksums)
+    jsb->s_checksum = jbd2_superblock_checksum (jsb);
+  return journal_write_block (journal, 0, jsb);
+}
+
+static error_t
 journal_update_superblock (journal_t *journal, uint32_t sequence,
 			   uint32_t tail)
 {
@@ -1148,7 +1175,7 @@ journal_update_superblock (journal_t *journal, uint32_t sequence,
   jsb->s_start = htobe32 (tail);
 
   JRNL_LOG_DEBUG ("[SB] Updating: Seq %u, Head %u", sequence, tail);
-  err = journal_write_block (journal, 0, jsb);
+  err = journal_write_superblock (journal);
   if (!err)
     journal->j_disk_tail = tail;
   return err;
@@ -2621,14 +2648,35 @@ setup_header (void *buf, const diskfs_transaction_t *txn, uint32_t block_type)
   h->h_sequence = htobe32 (txn->t_tid);
 }
 
+static void
+journal_set_block_checksum (const journal_t *journal, void *data, size_t offset)
+{
+  if (journal->j_checksums)
+    {
+      uint32_t checksum = htobe32 (ext4_crc32c_zero (journal->j_checksum_seed,
+						   data, block_size, offset,
+						   sizeof checksum));
+      memcpy ((char *) data + offset, &checksum, sizeof checksum);
+    }
+}
+
 /**
  * Writes a single Descriptor Block and its corresponding Data Blocks to the journal.
  */
 static error_t
 journal_write_batch (journal_t *journal, const diskfs_transaction_t *txn,
 		     void *descriptor_buf, uint32_t descriptor_loc,
-		     size_t batch_start_iter, uint32_t batch_count)
+		     size_t batch_start_iter, uint32_t batch_count,
+		     size_t last_tag_offset)
 {
+  char *last_tag = (char *) descriptor_buf + last_tag_offset;
+  uint32_t last_flags;
+  memcpy (&last_flags, last_tag + offsetof (journal_block_tag_t, t_flags),
+	  sizeof last_flags);
+  last_flags |= htobe32 (JBD2_FLAG_LAST_TAG);
+  memcpy (last_tag + offsetof (journal_block_tag_t, t_flags), &last_flags,
+	  sizeof last_flags);
+  journal_set_block_checksum (journal, descriptor_buf, journal_payload_limit (journal));
   error_t err = journal_write_block (journal, descriptor_loc, descriptor_buf);
   if (err)
     return err;
@@ -2669,13 +2717,22 @@ journal_write_payload (journal_t *journal, const diskfs_transaction_t *txn)
   setup_header (descriptor_buf, txn, JBD2_DESCRIPTOR_BLOCK);
 
   uint32_t tag_offset = sizeof (journal_header_t);
+  size_t last_tag_offset = 0;
+  const journal_superblock_t *jsb = journal->j_sb_buffer;
+  size_t tag_size = sizeof (journal_block_tag_t);
+  if (journal->j_checksums)
+    tag_size = sizeof (journal_block_tag3_t);
+  else if (journal->j_wide_blocks)
+    tag_size += sizeof (uint32_t);
+  const uint32_t sequence = htobe32 (txn->t_tid);
+  const uint32_t data_seed = journal->j_checksums
+    ? ext4_crc32c (journal->j_checksum_seed, &sequence, sizeof sequence) : 0;
   error_t err = 0;
   uint32_t descriptor_loc = journal_next_log_block_safe (journal);
 
   size_t iter = 0;
   size_t batch_start_iter = 0;
   uint32_t batch_count = 0;
-  size_t items_written = 0;
   journal_buffer_t *jb;
 
   while ((jb = journal_map_iterate (&txn->t_buffer_map, &iter)) != NULL)
@@ -2684,19 +2741,14 @@ journal_write_payload (journal_t *journal, const diskfs_transaction_t *txn)
       assert_backtrace (!jb->jb_awaiting_data);
 
       /* If the descriptor block is full, flush the current batch first */
-      if (tag_offset + sizeof (journal_block_tag_t) > block_size)
-	{
-	  journal_block_tag_t *prev_tag =
-	    (journal_block_tag_t *) ((char *) descriptor_buf + tag_offset -
-				     sizeof (journal_block_tag_t));
-	  uint32_t prev_flags = be32toh (prev_tag->t_flags);
-	  prev_tag->t_flags = htobe32 (prev_flags | JBD2_FLAG_LAST_TAG);
 
+      if (tag_offset + tag_size > journal_payload_limit (journal))
+	{
 	  JRNL_LOG_DEBUG ("[COMMIT] Writing Interleaved Batch (Desc loc: %u)",
 			  descriptor_loc);
 	  err =
 	    journal_write_batch (journal, txn, descriptor_buf, descriptor_loc,
-				 batch_start_iter, batch_count);
+				 batch_start_iter, batch_count, last_tag_offset);
 	  if (err)
 	    return err;
 
@@ -2710,15 +2762,8 @@ journal_write_payload (journal_t *journal, const diskfs_transaction_t *txn)
 	}
 
       /* Add the current block to the Descriptor Block */
-      journal_block_tag_t *tag =
-	(journal_block_tag_t *) ((char *) descriptor_buf + tag_offset);
-      tag->t_blocknr = htobe32 (jb->jb_blocknr);
-
-      items_written++;
-      uint32_t flags = JBD2_FLAG_SAME_UUID;
-
-      if (items_written == txn->t_buffer_map.size)
-	flags |= JBD2_FLAG_LAST_TAG;
+      journal_block_tag3_t tag = { .t_blocknr = htobe32 (jb->jb_blocknr) };
+      uint32_t flags = batch_count ? JBD2_FLAG_SAME_UUID : 0;
 
       /* Escaping Logic */
       uint32_t data_head;
@@ -2727,8 +2772,23 @@ journal_write_payload (journal_t *journal, const diskfs_transaction_t *txn)
       if (jb->jb_escaped)
 	flags |= JBD2_FLAG_ESCAPE;
 
-      tag->t_flags = htobe32 (flags);
-      tag_offset += sizeof (journal_block_tag_t);
+      tag.t_flags = htobe32 (flags);
+      if (journal->j_checksums)
+	{
+	  const char *data = jb->jb_shadow_data;
+	  uint32_t checksum = jb->jb_escaped
+	    ? ext4_crc32c_zero (data_seed, data, block_size, 0, sizeof (uint32_t))
+	    : ext4_crc32c (data_seed, data, block_size);
+	  tag.t_checksum = htobe32 (checksum);
+	}
+      last_tag_offset = tag_offset;
+      memcpy ((char *) descriptor_buf + tag_offset, &tag, tag_size);
+      tag_offset += tag_size;
+      if (!batch_count)
+	{
+	  memcpy ((char *) descriptor_buf + tag_offset, jsb->s_uuid, sizeof jsb->s_uuid);
+	  tag_offset += sizeof jsb->s_uuid;
+	}
       batch_count++;
     }
 
@@ -2739,7 +2799,7 @@ journal_write_payload (journal_t *journal, const diskfs_transaction_t *txn)
 		      descriptor_loc);
       err =
 	journal_write_batch (journal, txn, descriptor_buf, descriptor_loc,
-			     batch_start_iter, batch_count);
+			     batch_start_iter, batch_count, last_tag_offset);
     }
 
   return err;
@@ -2752,10 +2812,11 @@ static error_t
 journal_write_revoke_records (journal_t *journal,
 			      const diskfs_transaction_t *txn)
 {
-  uint32_t per_block = journal_revokes_per_block ();
+  uint32_t per_block = journal_revokes_per_block (journal);
+  uint32_t record_size = journal_revoke_record_size (journal);
   void *buf = journal->j_descriptor_buf;
   journal_revoke_header_t *header = buf;
-  uint32_t *records = (uint32_t *) (header + 1);
+  char *records = (char *) (header + 1);
   uint32_t n = 0;
   size_t iter = 0;
   journal_bucket_t *bucket;
@@ -2780,7 +2841,8 @@ journal_write_revoke_records (journal_t *journal,
       if (n == per_block || (!bucket && n > 0))
 	{
 	  header->r_count =
-	    htobe32 (sizeof (journal_revoke_header_t) + n * sizeof (uint32_t));
+	    htobe32 (sizeof (journal_revoke_header_t) + n * record_size);
+	  journal_set_block_checksum (journal, buf, journal_payload_limit (journal));
 	  error_t err = journal_write_block (journal,
 					     journal_next_log_block_safe
 					     (journal), buf);
@@ -2796,7 +2858,14 @@ journal_write_revoke_records (journal_t *journal,
 	  memset (buf, 0, block_size);
 	  setup_header (buf, txn, JBD2_REVOKE_BLOCK);
 	}
-      records[n++] = htobe32 (bucket->blocknr);
+      uint32_t words[2] = { htobe32 (bucket->blocknr), 0 };
+      if (journal->j_wide_blocks)
+	{
+	  words[1] = words[0];
+	  words[0] = 0;
+	}
+      memcpy (records + n * record_size, words, record_size);
+      n++;
     }
 }
 
@@ -2808,6 +2877,8 @@ journal_write_commit_record (journal_t *journal,
   void *commit_buf = journal->j_commit_buf;
   memset (commit_buf, 0, block_size);
   setup_header (commit_buf, txn, JBD2_COMMIT_BLOCK);
+  journal_set_block_checksum (journal, commit_buf,
+			      offsetof (journal_commit_csum_t, checksum));
   return journal_write_block (journal, commit_loc, commit_buf);
 }
 
@@ -2826,7 +2897,7 @@ journal_ensure_commit_space_locked (journal_t *journal,
   uint32_t needed =
     txn->t_buffer_map.size +
     (txn->t_buffer_map.size / JRNL_DESCRIPTOR_RATIO) +
-    journal_revoke_blocks (txn) + JRNL_COMMIT_MARGIN;
+    journal_revoke_blocks (journal, txn) + JRNL_COMMIT_MARGIN;
   uint32_t low_water =
     (journal->j_last - journal->j_first) / JRNL_LOW_WATER_RATIO;
 
@@ -2883,7 +2954,7 @@ journal_abort_locked (journal_t *journal, diskfs_transaction_t *txn,
   ext2_error ("commit of transaction %u failed (%s); journal aborted, "
 	      "making the file system read-only", txn->t_tid, strerror (err));
   jsb->s_errno = htobe32 ((uint32_t) -err);
-  err = journal_write_block (journal, 0, jsb);
+  err = journal_write_superblock (journal);
   if (err)
     JRNL_LOG_WARN ("Failed to record the abort in the journal superblock: "
 		   "%s", strerror (err));
@@ -3120,6 +3191,16 @@ out:
   return err;
 }
 
+static struct timespec
+journal_deadline (journal_t *journal, time_t seconds)
+{
+  struct timespec deadline;
+  if (clock_gettime (journal->j_wait_clock, &deadline) < 0)
+    ext2_panic ("Cannot read the journal wait clock: %s", strerror (errno));
+  deadline.tv_sec += seconds;
+  return deadline;
+}
+
 /**
  * The background journal thread (kjournald).
  * * Wakes up every 5 seconds to commit the currently running transaction
@@ -3152,7 +3233,6 @@ static void *
 kjournald_thread (void *arg)
 {
   journal_t *journal = (journal_t *) arg;
-  struct timespec ts;
 
   JOURNAL_LOCK (journal);
   while (!journal->j_must_exit)
@@ -3163,12 +3243,10 @@ kjournald_thread (void *arg)
 	 has already gone.  */
       if (!commit)
 	{
-	  clock_gettime (CLOCK_MONOTONIC, &ts);
-	  ts.tv_sec += 5;
-
+	  struct timespec deadline = journal_deadline (journal, 5);
 	  int err = pthread_cond_clockwait (&journal->j_flusher_wakeup,
 					    &journal->j_state_lock,
-					    CLOCK_MONOTONIC, &ts);
+					    journal->j_wait_clock, &deadline);
 	  commit = err == ETIMEDOUT || journal->j_commit_requested;
 	}
       journal->j_commit_requested = 0;
@@ -3252,9 +3330,7 @@ journal_superblock_state (const journal_superblock_t *jsb, off_t file_size)
 
       if (checksums
 	  && (jsb->s_checksum_type != JBD2_CRC32C_CHKSUM
-	      || ext4_crc32c_zero (UINT32_MAX, jsb, sizeof *jsb,
-				   offsetof (journal_superblock_t, s_checksum),
-				   sizeof jsb->s_checksum) != be32toh (jsb->s_checksum)))
+	      || jsb->s_checksum != jbd2_superblock_checksum (jsb)))
 	{
 	  JRNL_LOG_WARN ("Journal superblock checksum mismatch.");
 	  return JOURNAL_NEEDS_REPLAY;
@@ -3309,6 +3385,10 @@ journal_create (struct node *journal_inode)
   if (!j)
     ext2_panic ("Cannot create journal struct.");
 
+  struct timespec now;
+  j->j_wait_clock = clock_gettime (CLOCK_MONOTONIC, &now) == 0
+    ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+
   init_map (j, journal_inode);
 
   /* Take ownership of the inode ref */
@@ -3344,12 +3424,16 @@ journal_create (struct node *journal_inode)
      that does not know them must not replay.  journal_check has made
      sure this is a V2 superblock.  */
   journal_superblock_t *jsb = (journal_superblock_t *) j->j_sb_buffer;
-  if (!(be32toh (jsb->s_feature_incompat) & JBD2_FEATURE_INCOMPAT_REVOKE))
+  const uint32_t incompat = be32toh (jsb->s_feature_incompat);
+  j->j_checksums = (incompat & JBD2_FEATURE_INCOMPAT_CSUM_V3) != 0;
+  j->j_wide_blocks = (incompat & JBD2_FEATURE_INCOMPAT_64BIT) != 0;
+  if (j->j_checksums)
+    j->j_checksum_seed = ext4_crc32c (UINT32_MAX, jsb->s_uuid, sizeof jsb->s_uuid);
+  if (!(incompat & JBD2_FEATURE_INCOMPAT_REVOKE))
     {
       jsb->s_feature_incompat =
-	htobe32 (be32toh (jsb->s_feature_incompat)
-		 | JBD2_FEATURE_INCOMPAT_REVOKE);
-      if (journal_write_block (j, 0, jsb))
+	htobe32 (incompat | JBD2_FEATURE_INCOMPAT_REVOKE);
+      if (journal_write_superblock (j))
 	ext2_panic ("[JOURNAL] Cannot write the journal superblock!");
       flush_to_disk ("journal feature update");
     }
@@ -3417,27 +3501,35 @@ journal_quiesce_checkpoints (journal_t *journal)
      checkpoint list.  */
   journal_commit_running_transaction_locked (journal);
   /* Set a 10-second deadline for the active commit to finish. */
-  struct timespec ts;
-  clock_gettime (CLOCK_MONOTONIC, &ts);
-  ts.tv_sec += 10;
+  struct timespec deadline = journal_deadline (journal, 10);
 
   int err = 0;
 
   /* Wait for any active commit to finish writing to the log */
   while (journal->j_committing_transaction != NULL && err == 0)
     err = pthread_cond_clockwait (&journal->j_commit_done,
-				  &journal->j_state_lock, CLOCK_MONOTONIC, &ts);
+				  &journal->j_state_lock, journal->j_wait_clock,
+				  &deadline);
+  if (err == ETIMEDOUT && !journal->j_committing_transaction)
+    err = 0;
+  diskfs_transaction_t *commit = journal->j_committing_transaction;
+  if (err && commit)
+    JRNL_LOG_WARN ("Quiesce failed waiting for transaction %u (state %u, "
+		   "%u participants): %s", commit->t_tid, commit->t_state,
+		   commit->t_active_threads, strerror (err));
   while (journal->j_tail_writing && err == 0)
-    err = pthread_cond_clockwait (&journal->j_tail_written,
-				  &journal->j_state_lock, CLOCK_MONOTONIC, &ts);
+    {
+      err = pthread_cond_clockwait (&journal->j_tail_written,
+				    &journal->j_state_lock, journal->j_wait_clock,
+				    &deadline);
+      if (err == ETIMEDOUT && !journal->j_tail_writing)
+	err = 0;
+      if (err)
+	JRNL_LOG_WARN ("Quiesce failed waiting for the journal tail: %s",
+		       strerror (err));
+    }
   if (err)
     {
-      /* A handle is still open on the committing transaction, as an RPC
-	 stuck waiting for something else would hold it.  Leave the
-	 checkpoint list and the log as they are, for a replay at the
-	 next mount.  */
-      JRNL_LOG_WARN
-	("Quiesce timed out! Transaction deadlocked. Leaving journal dirty.");
       JOURNAL_UNLOCK (journal);
       return 0;
     }

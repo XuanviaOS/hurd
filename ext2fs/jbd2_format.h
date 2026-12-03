@@ -37,8 +37,7 @@
 
 #define JBD2_PACKED __attribute__((packed))
 
-/* Journal superblock features.  This journal writes 32-bit block tags
-   without checksums, and revoke records.  */
+/* Journal superblock features.  */
 #define JBD2_FEATURE_COMPAT_CHECKSUM	  0x00000001	/* v1 commit checksums */
 #define JBD2_FEATURE_INCOMPAT_REVOKE	  0x00000001	/* Revoke blocks */
 #define JBD2_FEATURE_INCOMPAT_64BIT	  0x00000002	/* 64-bit block tags */
@@ -51,7 +50,9 @@
 /* The features a journal may have for this implementation to write it.  */
 #define JBD2_KNOWN_COMPAT_FEATURES	0
 #define JBD2_KNOWN_ROCOMPAT_FEATURES	0
-#define JBD2_KNOWN_INCOMPAT_FEATURES	JBD2_FEATURE_INCOMPAT_REVOKE
+#define JBD2_KNOWN_INCOMPAT_FEATURES \
+  (JBD2_FEATURE_INCOMPAT_REVOKE | JBD2_FEATURE_INCOMPAT_64BIT \
+   | JBD2_FEATURE_INCOMPAT_CSUM_V3)
 
 /**
  * The Journal Superblock (Version 2).
@@ -85,6 +86,8 @@ typedef struct JBD2_PACKED journal_superblock_s
   uint32_t s_checksum;		/* crc32c(superblock) */
   uint8_t s_users[16 * 48];	/* ids of all filesystems sharing log */
 } journal_superblock_t;
+
+uint32_t jbd2_superblock_checksum (const journal_superblock_t *journal);
 
 _Static_assert (sizeof (journal_superblock_t) == 1024,
 		"JBD2 Superblock size mismatch! Check padding.");
@@ -132,8 +135,8 @@ typedef struct JBD2_PACKED journal_commit_csum_s
 
 /**
  * The Revoke Block header.
- * Followed by big-endian 32-bit block numbers (64-bit ones only with the
- * 64BIT feature, which this journal does not use).  Recovery skips the
+ * Followed by big-endian block numbers (64-bit with the 64BIT feature).
+ * Recovery skips the
  * copies of a revoked block in the revoking transaction and in older
  * ones.
  */

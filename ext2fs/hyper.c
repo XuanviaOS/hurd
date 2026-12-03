@@ -89,12 +89,10 @@ check_ext4_group_descriptors (uint32_t blocks)
 	   slot < desc_per_block && first + slot < groups_count; slot++)
 	{
 	  uint32_t group = first + slot;
-	  uint32_t number = htole32 (group);
 	  const struct ext4_group_desc *desc = buffer + slot * group_desc_stride;
-	  uint32_t csum = ext4_crc32c (ext4_checksum_seed, &number, sizeof number);
-	  csum = ext4_crc32c_zero (csum, desc, group_desc_stride,
-				  offsetof (struct ext2_group_desc, bg_checksum), 2);
-	  if ((uint16_t) csum != le16toh (desc->low.bg_checksum))
+	  uint16_t csum = ext4_group_checksum (ext4_checksum_seed, group,
+					       group_desc_stride, &desc->low);
+	  if (csum != le16toh (desc->low.bg_checksum))
 	    ext2_panic ("ext4 group descriptor %u checksum mismatch", group);
 	  if (group_desc_stride == sizeof *desc
 	      && (desc->bg_inode_table_hi || desc->bg_block_bitmap_hi
@@ -159,9 +157,7 @@ get_hypermetadata (void)
       if (sblock->s_checksum_type != 1)
 	ext2_panic ("unsupported ext4 metadata checksum type %u",
 		    sblock->s_checksum_type);
-      if (ext4_crc32c (UINT32_MAX, sblock,
-		       offsetof (struct ext2_super_block, s_checksum))
-	  != le32toh (sblock->s_checksum))
+      if (ext4_superblock_checksum (sblock) != sblock->s_checksum)
 	ext2_panic ("ext4 superblock checksum mismatch");
       if (sblock->s_creator_os != htole32 (EXT2_OS_LINUX)
 	  || !(incompat & EXT4_FEATURE_INCOMPAT_EXTENTS))
@@ -249,13 +245,16 @@ get_hypermetadata (void)
   if (incompat & EXT4_FEATURE_INCOMPAT_EXTENTS)
     {
       if (incompat & EXT3_FEATURE_INCOMPAT_RECOVER
-	  || ro_compat & EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT
 	  || le16toh (sblock->s_state) != EXT2_VALID_FS
-	  || sblock->s_last_orphan)
+	  || (!ext2_replay_orphans
+	      && (sblock->s_last_orphan || ro_compat & EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT)))
 	ext2_panic ("extent filesystem needs recovery; check it offline with e2fsck");
-      if (!diskfs_hard_readonly)
-	ext2_warning ("mounted read-only because the filesystem uses extents");
-      diskfs_readonly = diskfs_hard_readonly = 1;
+      if (!(compat & EXT3_FEATURE_COMPAT_HAS_JOURNAL))
+	{
+	  if (!diskfs_hard_readonly)
+	    ext2_warning ("mounted read-only because extents require a journal for writes");
+	  diskfs_readonly = diskfs_hard_readonly = 1;
+	}
     }
 
   blocks = le32toh (sblock->s_blocks_count);
@@ -266,6 +265,7 @@ get_hypermetadata (void)
       || blocks <= first_data_block
       || !blocks_per_group || blocks_per_group > block_size * 8
       || !inodes_per_group || inodes_per_group > block_size * 8
+      || (ext4_metadata_csum && (blocks_per_group % 8 || inodes_per_group % 8))
       || inodes_per_group % inodes_per_block)
     ext2_panic ("invalid block or inode group geometry");
 
@@ -378,6 +378,8 @@ diskfs_set_hypermetadata (int wait, int clean)
       pthread_spin_lock (&global_lock);
       /* Before writing, set the time of write */
       sblock->s_wtime = htole32 (diskfs_mtime->seconds);
+      if (ext4_metadata_csum)
+	sblock->s_checksum = ext4_superblock_checksum (sblock);
       sblock_dirty = 0;
       memcpy (mapped_sblock, sblock, SBLOCK_SIZE);
       pthread_spin_unlock (&global_lock);
@@ -414,6 +416,7 @@ static error_t
 write_needs_recovery_flag (int set)
 {
   uint32_t flag = htole32 (EXT3_FEATURE_INCOMPAT_RECOVER);
+  uint32_t orphan_flag = htole32 (EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT);
   struct ext2_super_block *disk_sblock = NULL;
   size_t amount = 0;
   error_t err;
@@ -431,6 +434,13 @@ write_needs_recovery_flag (int set)
     {
       sblock->s_feature_incompat &= ~flag;
       mapped_sblock->s_feature_incompat &= ~flag;
+      sblock->s_feature_ro_compat &= ~orphan_flag;
+      mapped_sblock->s_feature_ro_compat &= ~orphan_flag;
+    }
+  if (ext4_metadata_csum)
+    {
+      sblock->s_checksum = ext4_superblock_checksum (sblock);
+      mapped_sblock->s_checksum = ext4_superblock_checksum (mapped_sblock);
     }
   pthread_spin_unlock (&global_lock);
 
@@ -443,7 +453,12 @@ write_needs_recovery_flag (int set)
       if (set)
 	disk_sblock->s_feature_incompat |= flag;
       else
-	disk_sblock->s_feature_incompat &= ~flag;
+	{
+	  disk_sblock->s_feature_incompat &= ~flag;
+	  disk_sblock->s_feature_ro_compat &= ~orphan_flag;
+	}
+      if (ext4_metadata_csum)
+	disk_sblock->s_checksum = ext4_superblock_checksum (disk_sblock);
       err = store_write (store, SBLOCK_OFFS >> store->log2_block_size,
 			 disk_sblock, SBLOCK_SIZE, &amount);
       if (!err && amount != SBLOCK_SIZE)

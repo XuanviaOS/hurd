@@ -38,6 +38,12 @@
    entries that straddle device blocks (but read those that do)...  */
 #define DIRBLKSIZ block_size
 
+static size_t
+linear_dir_block_size (void)
+{
+  return DIRBLKSIZ - (ext4_metadata_csum ? EXT4_DIR_TAIL_SIZE : 0);
+}
+
 enum slot_status
 {
   /* This means we haven't yet found room for a new entry.  */
@@ -141,7 +147,7 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
 		    struct node **npp, struct dirstat *ds, struct protid *cred)
 {
   error_t err;
-  ino_t inum;
+  ino_t inum = 0;
   size_t namelen;
   int spec_dotdot;
   struct node *np = 0;
@@ -156,6 +162,7 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
   int looped;
   enum lookup_type type;
   int readonly_create = 0;
+  int verify_read = ext4_metadata_csum && diskfs_readonly;
   char verified_block[ext4_metadata_csum ? block_size : 1]
     __attribute__ ((aligned (4)));
 
@@ -167,7 +174,7 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
 
   spec_dotdot = l_flags & SPEC_DOTDOT;
   type = l_flags & ~SPEC_DOTDOT;
-  if (ext4_metadata_csum)
+  if (verify_read)
     {
       if (ds)
 	diskfs_null_dirstat (ds);
@@ -203,7 +210,7 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
     ds->stat = LOOKING;
 
   /* Map in the directory contents. */
-  if (!ext4_metadata_csum)
+  if (!verify_read)
     {
       memobj = diskfs_get_filemap (dp, prot);
 
@@ -226,7 +233,7 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
 
   /* Start the lookup at diskfs_node_disknode (DP)->dir_idx.  */
   idx = diskfs_node_disknode (dp)->dir_idx;
-  if (idx * DIRBLKSIZ > dp->dn_stat.st_size)
+  if (idx * DIRBLKSIZ >= dp->dn_stat.st_size)
     idx = 0;			/* just in case */
   blockaddr = buf + idx * DIRBLKSIZ;
   looped = (idx == 0);
@@ -237,7 +244,8 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
   while (!looped || idx < lastidx)
     {
       vm_address_t scan = blockaddr;
-      if (ext4_metadata_csum)
+
+      if (verify_read)
 	{
 	  mach_msg_type_number_t amount;
 	  err = diskfs_node_rdwr (dp, verified_block, (off_t) idx * DIRBLKSIZ,
@@ -432,9 +440,13 @@ dirscanblock (vm_address_t blockaddr, struct node *dp, int idx,
   int looking = 0;
   int countcopies = 0;
   int consider_compress = 0;
+  int indexed = diskfs_node_disknode (dp)->info.i_flags & EXT2_BTREE_FL;
+  int index_block = indexed && ext4_metadata_csum
+    && (idx == 0 || (!ext4_get_le32 ((void *) blockaddr)
+		     && ext4_get_le16 ((void *) (blockaddr + 4)) == DIRBLKSIZ));
+  size_t size = index_block ? DIRBLKSIZ : linear_dir_block_size ();
 
-  if (ds && (ds->stat == LOOKING
-	     || ds->stat == COMPRESS))
+  if (!index_block && ds && (ds->stat == LOOKING || ds->stat == COMPRESS))
     {
       looking = 1;
       countcopies = 1;
@@ -442,7 +454,7 @@ dirscanblock (vm_address_t blockaddr, struct node *dp, int idx,
     }
 
   for (currentoff = blockaddr, prevoff = 0;
-       currentoff < blockaddr + DIRBLKSIZ;
+       currentoff < blockaddr + size;
        prevoff = currentoff, currentoff += le16toh (entry->rec_len))
     {
       entry = (struct ext2_dir_entry_2 *)currentoff;
@@ -450,7 +462,7 @@ dirscanblock (vm_address_t blockaddr, struct node *dp, int idx,
       if (!le16toh (entry->rec_len)
 	  || le16toh (entry->rec_len) % EXT2_DIR_PAD
 	  || entry->name_len > EXT2_NAME_LEN
-	  || currentoff + le16toh (entry->rec_len) > blockaddr + DIRBLKSIZ
+	  || currentoff + le16toh (entry->rec_len) > blockaddr + size
 	  || EXT2_DIR_REC_LEN (entry->name_len) > le16toh (entry->rec_len)
 	  || memchr (entry->name, '\0', entry->name_len))
 	{
@@ -518,7 +530,7 @@ dirscanblock (vm_address_t blockaddr, struct node *dp, int idx,
       ds->nbytes = nbytes;
     }
 
-  if (currentoff >= blockaddr + DIRBLKSIZ)
+  if (currentoff >= blockaddr + size)
     {
       int i;
       /* The name is not in this block. */
@@ -603,11 +615,13 @@ dirblock_get_write_access (struct node *dp, int idx, int create,
 
 /* Hand the journal the edited directory block BLK, mapped at DATA.  */
 static error_t
-dirblock_mark_dirty (block_t blk, vm_address_t data)
+dirblock_mark_dirty (struct node *dp, block_t blk, vm_address_t data)
 {
   diskfs_transaction_t *txn;
   error_t err;
 
+  if (ext4_metadata_csum)
+    ext4_update_directory_block (dp, (void *) data);
   if (!blk)
     return 0;
 
@@ -626,6 +640,99 @@ dirblock_release_access (block_t blk)
     journal_release_access (journal_thread_transaction (), blk);
 }
 
+static error_t
+dir_linearize_index (struct node *dp, struct dirstat *ds)
+{
+  struct ext2_inode_info *info = &diskfs_node_disknode (dp)->info;
+  if (!ext4_metadata_csum || !(info->i_flags & EXT2_BTREE_FL))
+    return 0;
+
+  diskfs_transaction_t *txn = journal_thread_transaction ();
+  if (!txn)
+    return EROFS;
+
+  unsigned char root[DIRBLKSIZ] __attribute__ ((aligned (4)));
+  error_t err = hurd_safe_copyin (root, (void *) ds->mapbuf, DIRBLKSIZ);
+  if (err)
+    return err;
+  err = ext4_check_directory_block (dp, root, 0);
+  if (err)
+    return err;
+  if (root[6] != 1 || root[18] != 2 || root[8] != '.'
+      || root[20] != '.' || root[21] != '.'
+      || !ext4_get_le32 (root) || !ext4_get_le32 (root + 12))
+    return EIO;
+  if (root[30] > 1)
+    return EOPNOTSUPP;
+
+  unsigned int children = root[30] ? ext4_get_le16 (root + 34) : 0;
+  struct index_block
+  {
+    unsigned int logical;
+    block_t physical;
+  } blocks[children + 1];
+  blocks[0].logical = 0;
+  unsigned char empty[DIRBLKSIZ] __attribute__ ((aligned (4)));
+  for (unsigned int child = 1; child <= children; child++)
+    {
+      unsigned int logical = ext4_get_le32 (root + 28 + child * 8);
+      if (!logical || logical >= dp->dn_stat.st_size / DIRBLKSIZ)
+	return EIO;
+      for (unsigned int previous = 1; previous < child; previous++)
+	if (blocks[previous].logical == logical)
+	  return EIO;
+      size_t offset = (size_t) logical * DIRBLKSIZ;
+      err = hurd_safe_copyin (empty, (void *) (ds->mapbuf + offset), DIRBLKSIZ);
+      if (err)
+	return err;
+      if (ext4_get_le32 (empty) || ext4_get_le16 (empty + 4) != DIRBLKSIZ)
+	return EIO;
+      err = ext4_check_directory_block (dp, empty, offset);
+      if (err)
+	return err;
+      blocks[child].logical = logical;
+    }
+
+  struct ext2_dir_entry_2 *dotdot = (void *) (root + EXT2_DIR_REC_LEN (1));
+  dotdot->rec_len = htole16 (linear_dir_block_size () - EXT2_DIR_REC_LEN (1));
+  memset (root + 2 * EXT2_DIR_REC_LEN (1), 0,
+	  DIRBLKSIZ - 2 * EXT2_DIR_REC_LEN (1));
+  ext4_update_directory_block (dp, root);
+
+  err = journal_get_write_access (txn, dino_block (dp->cache_id));
+  if (err)
+    return err;
+  for (unsigned int index = 0; index <= children; index++)
+    {
+      err = dirblock_get_write_access (dp, blocks[index].logical, 0,
+				       &blocks[index].physical);
+      if (err)
+	{
+	  while (index > 0)
+	    dirblock_release_access (blocks[--index].physical);
+	  return err;
+	}
+    }
+
+  memset (empty, 0, DIRBLKSIZ);
+  ((struct ext2_dir_entry_2 *) empty)->rec_len = htole16 (linear_dir_block_size ());
+  ext4_update_directory_block (dp, empty);
+  for (unsigned int index = 0; index <= children; index++)
+    {
+      void *data = index ? empty : root;
+      void *mapping = (void *) (ds->mapbuf + (size_t) blocks[index].logical * DIRBLKSIZ);
+      if (hurd_safe_copyout (mapping, data, DIRBLKSIZ)
+	  || journal_mark_dirty_external (txn, blocks[index].physical, data))
+	ext2_panic ("cannot convert ext4 indexed directory inode %" PRIu64,
+		    dp->cache_id);
+    }
+
+  info->i_flags &= ~EXT2_BTREE_FL;
+  dp->dn_stat_dirty = 1;
+  diskfs_node_update (dp, 0);
+  return 0;
+}
+
 /* Following a lookup call for CREATE, this adds a node to a directory.
    DP is the directory to be modified; NAME is the name to be entered;
    NP is the node being linked in; DS is the cached information returned
@@ -639,6 +746,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
   struct ext2_dir_entry_2 *new;
   size_t namelen = strlen (name);
   size_t needed = EXT2_DIR_REC_LEN (namelen);
+  size_t size = linear_dir_block_size ();
   size_t oldneeded;
   vm_address_t fromoff, tooff;
   size_t totfreed;
@@ -649,6 +757,13 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
   assert_backtrace (ds->type == CREATE);
 
   assert_backtrace (!diskfs_readonly);
+
+  err = dir_linearize_index (dp, ds);
+  if (err)
+    {
+      munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+      return err;
+    }
 
   dp->dn_set_mtime = 1;
 
@@ -697,7 +812,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
 	 for the new entry. */
       fromoff = tooff = (vm_address_t) ds->entry;
 
-      while (fromoff < (vm_address_t) ds->entry + DIRBLKSIZ)
+      while (fromoff < (vm_address_t) ds->entry + size)
 	{
 	  struct ext2_dir_entry_2 *from = (struct ext2_dir_entry_2 *)fromoff;
 	  struct ext2_dir_entry_2 *to = (struct ext2_dir_entry_2 *) tooff;
@@ -715,7 +830,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
 	  fromoff += fromreclen;
 	}
 
-      totfreed = (vm_address_t) ds->entry + DIRBLKSIZ - tooff;
+      totfreed = (vm_address_t) ds->entry + size - tooff;
       assert_backtrace (totfreed >= needed);
 
       new = (struct ext2_dir_entry_2 *) tooff;
@@ -724,7 +839,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
 
     case EXTEND:
       /* Extend the file. */
-      assert_backtrace (needed <= DIRBLKSIZ);
+      assert_backtrace (needed <= size);
 
       oldsize = dp->dn_stat.st_size;
       if ((off_t)(oldsize + DIRBLKSIZ) != (dp->dn_stat.st_size + DIRBLKSIZ))
@@ -764,7 +879,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
       dp->dn_stat.st_size = oldsize + DIRBLKSIZ;
       dp->dn_set_ctime = 1;
 
-      new->rec_len = htole16 (DIRBLKSIZ);
+      new->rec_len = htole16 (size);
       break;
 
     default:
@@ -796,7 +911,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
   diskfs_node_disknode (dp)->info.i_flags &= ~EXT2_BTREE_FL;
   dp->dn_set_mtime = 1;
 
-  err = dirblock_mark_dirty (blk, ds->mapbuf + ds->idx * DIRBLKSIZ);
+  err = dirblock_mark_dirty (dp, blk, ds->mapbuf + ds->idx * DIRBLKSIZ);
   munmap ((caddr_t) ds->mapbuf, ds->mapextent);
   if (err)
     return err;
@@ -868,7 +983,9 @@ diskfs_dirremove_hard (struct node *dp, struct dirstat *ds)
 
   assert_backtrace (!diskfs_readonly);
 
-  err = dirblock_get_write_access (dp, ds->idx, 0, &blk);
+  err = dir_linearize_index (dp, ds);
+  if (!err)
+    err = dirblock_get_write_access (dp, ds->idx, 0, &blk);
   if (err)
     {
       munmap ((caddr_t) ds->mapbuf, ds->mapextent);
@@ -887,7 +1004,7 @@ diskfs_dirremove_hard (struct node *dp, struct dirstat *ds)
   dp->dn_set_mtime = 1;
   diskfs_node_disknode (dp)->info.i_flags &= ~EXT2_BTREE_FL;
 
-  err = dirblock_mark_dirty (blk, ds->mapbuf + ds->idx * DIRBLKSIZ);
+  err = dirblock_mark_dirty (dp, blk, ds->mapbuf + ds->idx * DIRBLKSIZ);
   munmap ((caddr_t) ds->mapbuf, ds->mapextent);
   if (err)
     return err;
@@ -921,7 +1038,9 @@ diskfs_dirrewrite_hard (struct node *dp, struct node *np, struct dirstat *ds)
 
   assert_backtrace (!diskfs_readonly);
 
-  err = dirblock_get_write_access (dp, ds->idx, 0, &blk);
+  err = dir_linearize_index (dp, ds);
+  if (!err)
+    err = dirblock_get_write_access (dp, ds->idx, 0, &blk);
   if (err)
     {
       munmap ((caddr_t) ds->mapbuf, ds->mapextent);
@@ -932,7 +1051,7 @@ diskfs_dirrewrite_hard (struct node *dp, struct node *np, struct dirstat *ds)
   dp->dn_set_mtime = 1;
   diskfs_node_disknode (dp)->info.i_flags &= ~EXT2_BTREE_FL;
 
-  err = dirblock_mark_dirty (blk, ds->mapbuf + ds->idx * DIRBLKSIZ);
+  err = dirblock_mark_dirty (dp, blk, ds->mapbuf + ds->idx * DIRBLKSIZ);
   munmap ((caddr_t) ds->mapbuf, ds->mapextent);
   if (err)
     return err;
