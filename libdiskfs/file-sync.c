@@ -1,4 +1,4 @@
-/* libdiskfs implementation of fs.defs: file_seek
+/* libdiskfs implementation of fs.defs: file_sync
    Copyright (C) 1992, 1993, 1994, 1995, 1996 Free Software Foundation
 
    This program is free software; you can redistribute it and/or
@@ -17,6 +17,12 @@
 
 #include "priv.h"
 #include "fs_S.h"
+
+error_t __attribute__ ((weak))
+diskfs_file_sync_data (struct node *np)
+{
+  return 0;
+}
 
 /* Implement file_sync as described in <hurd/fs.defs>. */
 kern_return_t
@@ -47,6 +53,10 @@ diskfs_S_file_sync (struct protid *cred,
 
   if (wait)
     {
+      error_t err = diskfs_file_sync_data (np);
+      if (err)
+	return err;
+
       /* With a journal, diskfs_file_update leaves the metadata to it.
 	 Commit everything so far and wait for it, as jbd2's
 	 jbd2_complete_transaction does for ext4's fsync, so that the file

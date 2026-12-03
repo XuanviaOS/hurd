@@ -110,7 +110,16 @@ diskfs_S_io_write (struct protid *cred,
     diskfs_notice_filechange (np, FILE_CHANGED_WRITE, off, off + nwritten);
  out:
   pthread_mutex_unlock (&np->lock);
-  diskfs_journal_end_transaction (txn, !err, should_sync);
+  if (!err && should_sync)
+    {
+      err = diskfs_file_sync_data (np);
+      if (!err)
+	err = diskfs_journal_commit_transaction (txn);
+      else
+	diskfs_journal_stop_transaction (txn);
+    }
+  else
+    diskfs_journal_end_transaction (txn, !err, 0);
   /* Freed blocks can come back once the journal commits.  The write is
      done again from the start, at the same offset: OFF is no longer -1,
      so an append goes where it was going to go.  */

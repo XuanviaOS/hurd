@@ -624,6 +624,13 @@ void diskfs_write_disknode (struct node *np, int wait);
    then return only after the physical media has been completely updated.  */
 void diskfs_file_update (struct node *np, int wait);
 
+/* Finish a synchronous file writeback and report persistent I/O errors.
+   Called after diskfs_file_update and before a journal commit, without
+   the node lock.  A synchronous write may already hold a journal handle;
+   the hook must not wait for that transaction to commit.  The default
+   returns success.  */
+error_t diskfs_file_sync_data (struct node *np);
+
 /* The user must define this function unless she wants to use the node
    cache.  See the section `Node cache' below.  For each active node, call
    FUN.  The node is to be locked around the call to FUN.  If FUN
