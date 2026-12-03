@@ -9,6 +9,7 @@
 #include <mach/host_info.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/xattr.h>
@@ -22,6 +23,20 @@ failure (const char *operation, error_t error)
             operation, error);
   mach_print (message);
   return 1;
+}
+
+static int
+check_mapped_overwrite (int fd, const char *payload, size_t size)
+{
+  void *mapped = mmap (NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (mapped == MAP_FAILED)
+    return failure ("map existing file for overwrite", errno);
+  memcpy (mapped, payload, size);
+  if (fsync (fd))
+    return failure ("sync mapped overwrite of existing file", errno);
+  if (munmap (mapped, size))
+    return failure ("unmap synced file", errno);
+  return 0;
 }
 
 static int
@@ -219,6 +234,124 @@ remount_readonly (fsys_t control)
   return EBUSY;
 }
 
+static int
+check_inline_file (const char *name, const char *expected)
+{
+  char buffer[128];
+  size_t length = strlen (expected);
+  struct stat info;
+  int fd = open (name, O_RDONLY);
+  if (fd < 0 || fstat (fd, &info) || info.st_size != length || info.st_blocks
+      || read (fd, buffer, sizeof buffer) != length
+      || memcmp (buffer, expected, length))
+    return failure ("read ext4 inline file", EIO);
+  const char *mapped = mmap (NULL, length, PROT_READ, MAP_SHARED, fd, 0);
+  if (mapped == MAP_FAILED || memcmp (mapped, expected, length)
+      || munmap ((void *) mapped, length) || close (fd))
+    return failure ("map ext4 inline file", EIO);
+  return 0;
+}
+
+static int
+check_ext4_inline (void)
+{
+  static const char body[] = "/etc/boot-core-inline-body";
+  static const char tail[] = "/etc/boot-core-inline-tail";
+  static const char path[] = "/etc/boot-core-inline-dir";
+  static const char expected[] =
+    "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz";
+  static const char *const names[] = { ".", "..", "first", "tail-entry" };
+
+  int invalid = open ("/etc/boot-storage-inline-invalid", O_RDONLY);
+  if (invalid >= 0)
+    {
+      if (close (invalid))
+	return failure ("close malformed inline fixture marker", errno);
+      if (open (body, O_RDONLY) >= 0 || errno != EIO)
+	return failure ("reject malformed inline inode size", errno);
+    }
+  else if (errno != ENOENT || check_inline_file (body, "small inline body\n"))
+    return 1;
+
+  if (check_inline_file (tail, expected)
+      || check_inline_file ("/etc/boot-core-inline-dir/tail-entry", expected))
+    return 1;
+  if (open ("/etc/boot-core-inline-dir/missing", O_RDONLY) >= 0 || errno != ENOENT)
+    return failure ("look up missing ext4 inline directory entry", errno);
+
+  DIR *dir = opendir (path);
+  if (!dir)
+    return failure ("open ext4 inline directory", errno);
+  struct stat current, parent, etc;
+  if (fstat (dirfd (dir), &current) || current.st_size != 84 || current.st_blocks
+      || fstatat (dirfd (dir), "..", &parent, 0) || stat ("/etc", &etc)
+      || parent.st_ino != etc.st_ino)
+    return failure ("validate ext4 inline directory inode and parent", EIO);
+  for (size_t index = 0; index < sizeof names / sizeof names[0]; index++)
+    {
+      struct dirent *entry = readdir (dir);
+      if (!entry || strcmp (entry->d_name, names[index]))
+	return failure ("enumerate ext4 inline directory", EIO);
+    }
+  errno = 0;
+  if (readdir (dir) || errno || closedir (dir))
+    return failure ("finish ext4 inline directory enumeration", EIO);
+  mach_print ("\nHurd ext4 inline data passed\n");
+  return 0;
+}
+
+static int
+check_ext4_bigalloc (void)
+{
+  static const char zeros[64];
+  char data[sizeof zeros];
+  struct statfs fs;
+  int fd = open ("/etc/boot-core-sparse", O_RDONLY);
+  if (fd < 0 || fstatfs (fd, &fs))
+    return failure ("open ext4 bigalloc fixture", errno);
+  if ((fs.f_bsize != 1024 && fs.f_bsize != 4096)
+      || fs.f_bfree % (16384 / fs.f_bsize)
+      || pread (fd, data, sizeof data, 49152) != sizeof data
+      || memcmp (data, zeros, sizeof data) || close (fd))
+    return failure ("read ext4 bigalloc unwritten extent and cluster accounting", EIO);
+  mach_print ("\nHurd ext4 bigalloc passed\n");
+  return 0;
+}
+
+static int
+check_feature_recovery (void)
+{
+  static const char name[] = "/etc/replayed-feature";
+  char data[1024];
+  int fd = open ("/etc/boot-storage-feature-recovery", O_RDONLY);
+  if (fd < 0)
+    return errno == ENOENT ? 0 : failure ("open feature recovery marker", errno);
+  ssize_t amount = read (fd, data, sizeof data);
+  if (close (fd))
+    return failure ("close feature recovery marker", errno);
+  if (amount == 12 && !memcmp (data, "inline_data\n", 12))
+    return check_inline_file (name,
+			      "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWX");
+  if (amount != 9 || memcmp (data, "bigalloc\n", 9))
+    return failure ("read feature recovery marker", EIO);
+
+  fd = open (name, O_RDONLY);
+  if (fd < 0)
+    return failure ("open replayed bigalloc file", errno);
+  for (size_t total = 0; total < 4096; total += amount)
+    {
+      amount = read (fd, data, sizeof data);
+      if (amount <= 0 || (size_t) amount > 4096 - total)
+	return failure ("read replayed bigalloc file", EIO);
+      for (size_t offset = 0; offset < (size_t) amount; offset++)
+	if (data[offset] != 'R')
+	  return failure ("validate replayed bigalloc data", EIO);
+    }
+  if (read (fd, data, 1) != 0 || close (fd))
+    return failure ("validate replayed bigalloc size", EIO);
+  return 0;
+}
+
 int
 main (void)
 {
@@ -226,6 +359,7 @@ main (void)
   static const char removed[] = "/tmp/boot-storage-removed";
   static const char result[] = "/tmp/boot-core-write";
   static const char payload[] = "extent fixture\n";
+  static const char synced_payload[] = "synced fixture\n";
   static const char hole[sizeof payload];
   char data[sizeof payload];
   char writable[] = "--writable";
@@ -236,6 +370,8 @@ main (void)
     {
       if (close (fd))
 	return failure ("close recovery fixture marker", errno);
+      if (check_feature_recovery ())
+	return 1;
       if (open (result, O_CREAT | O_EXCL | O_WRONLY, 0600) >= 0 || errno != EROFS)
 	return failure ("create after read-only journal replay", errno);
       mach_print ("\nHurd journal recovery mounted read-only\n");
@@ -254,7 +390,7 @@ main (void)
       if (fd >= 0)
 	{
 	  if (read (fd, data, sizeof data) != sizeof data
-	      || memcmp (data, payload, sizeof data) || close (fd))
+	      || memcmp (data, synced_payload, sizeof data) || close (fd))
 	    return failure ("validate journal replay data", EIO);
 	  if (open (result, O_WRONLY) >= 0 || errno != EROFS)
 	    return failure ("write after read-only journal replay", errno);
@@ -280,8 +416,25 @@ main (void)
     {
       if (close (fd))
         return failure ("close ext4 fixture marker", errno);
+      int inline_marker = open ("/etc/boot-storage-inline", O_RDONLY);
+      if (inline_marker < 0 && errno != ENOENT)
+	return failure ("check ext4 inline fixture marker", errno);
+      int bigalloc_marker = open ("/etc/boot-storage-bigalloc", O_RDONLY);
+      if (bigalloc_marker < 0 && errno != ENOENT)
+	return failure ("check ext4 bigalloc fixture marker", errno);
+      int inline_data = inline_marker >= 0;
+      int bigalloc = bigalloc_marker >= 0;
+      if ((inline_data && close (inline_marker)) || (bigalloc && close (bigalloc_marker)))
+	return failure ("close ext4 feature fixture marker", errno);
+      if (inline_data || bigalloc)
+	{
+	  error = fsys_set_options (control, writable, sizeof writable, 0);
+	  if (error != EROFS)
+	    return failure ("refuse writable remount of ext4 feature volume", error);
+	}
       mach_port_deallocate (mach_task_self (), control);
-      if (check_ext4 (0))
+      if (check_ext4 (0) || (inline_data && check_ext4_inline ())
+          || (bigalloc && check_ext4_bigalloc ()))
         return 1;
       mach_print ("\nHurd bootstrap storage checks passed\n");
       return 0;
@@ -324,9 +477,32 @@ main (void)
 	      || unlink (orphans[index]) || fsync (fd))
 	    return failure ("commit an open unlinked file", errno);
 	}
-      fd = open (result, O_RDONLY);
+      fd = open (result, O_RDWR);
       if (fd < 0 || fsync (fd) || close (fd))
         return failure ("journal commit", errno);
+      int sync_marker = open ("/etc/boot-storage-osync", O_RDONLY);
+      if (sync_marker >= 0)
+	{
+	  if (close (sync_marker))
+	    return failure ("close O_SYNC fixture marker", errno);
+	  fd = open (result, O_WRONLY | O_SYNC);
+	  if (fd < 0 || pwrite (fd, synced_payload, sizeof synced_payload, 0)
+	      != sizeof synced_payload)
+	    return failure ("overwrite existing file with O_SYNC", errno);
+	  mach_print ("\nHurd O_SYNC overwrite completed\n");
+	}
+      else
+	{
+	  if (errno != ENOENT)
+	    return failure ("check O_SYNC fixture marker", errno);
+	  fd = open (result, O_RDWR);
+	  if (fd < 0)
+	    return failure ("reopen existing file for mapped overwrite", errno);
+	  if (check_mapped_overwrite (fd, synced_payload, sizeof synced_payload))
+	    return 1;
+	  if (close (fd))
+	    return failure ("close synced file", errno);
+	}
       mach_print ("\nHurd bootstrap storage journal committed\n");
       for (;;)
 	pause ();

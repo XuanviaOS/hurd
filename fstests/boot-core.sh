@@ -9,20 +9,31 @@ if [[ $# != 6 && $# != 7 ]]; then
     '          ext3-replay-invalid' \
     '          ext4 ext4-default ext4-mixed ext4-replay ext4-replay-invalid' \
     '          ext4-default-1k ext4-default-1k-bad-directory' \
+    '          ext4-default-inline ext4-default-inline-1k ext4-default-inline-invalid' \
+    '          ext4-default-bigalloc ext4-default-bigalloc-1k' \
     '          ext4-default-rw ext4-default-rw-1k ext4-default-rw-1k-indexed ext4-default-rw-2k' \
-    '          ext4-default-csum-crash' \
+    '          ext4-default-csum-crash ext4-default-csum-crash-osync' \
+    '          ext4-default-rw-external ext4-default-rw-external-1k' \
+    '          ext4-default-rw-external-invalid ext4-default-csum-crash-external[-osync]' \
     '          ext4-replay-csum ext4-replay-csum-invalid ext4-replay-csum-64bit' \
     '          ext4-replay-64bit ext4-replay-default ext4-replay-default-invalid' \
     '          ext4-replay-default-journal-target ext4-replay-default-bad-bitmap' \
+    '          ext4-replay-default-inline[-1k|-orphan]' \
+    '          ext4-replay-default-bigalloc[-1k|-bad-bitmap]' \
     '          ext4-replay-default-orphan-empty ext4-replay-default-orphan-active' \
     '          ext4-replay-default-orphan-empty-log ext4-replay-default-orphan-tree' \
     '          ext4-replay-default-orphan-invalid ext4-replay-default-orphan-duplicate' \
     '          ext4-replay-default-orphan-checksum ext4-replay-default-orphan-cycle' \
-    '          ext4-dirty ext4-unsupported-feature ext4-bad-super-checksum' \
+    '          ext4-dirty ext4-unsupported-feature' \
+    '          ext4-unsupported-encrypt ext4-unsupported-verity ext4-bad-super-checksum' \
     '          ext4-bad-group-checksum' >&2
   exit 2
 fi
 arch=$1
+case "$arch" in
+  i386|x86_64) x86=yes; emulator=x86_64 ;;
+  *) x86=no; emulator=$arch ;;
+esac
 kernel=$(realpath -e -- "$2")
 hurd_stage=$(realpath -e -- "$3")
 sysroot=$(realpath -e -- "$4")
@@ -31,12 +42,12 @@ output=$6
 profile=${7:-ext2}
 fs_block_size=4096
 case "$profile" in
-  ext2-1k|ext3-1k|ext4-default-1k|ext4-default-rw-1k*|ext4-default-1k-bad-directory) fs_block_size=1024 ;;
+  ext2-1k|ext3-1k|ext4-default-1k|ext4-default-rw-1k*|ext4-default-1k-bad-directory|ext4-default-rw-external-1k|ext4-default-inline-1k|ext4-default-bigalloc-1k|ext4-replay-default-inline-1k|ext4-replay-default-bigalloc-1k) fs_block_size=1024 ;;
   ext4-default-rw-2k) fs_block_size=2048 ;;
 esac
 crash_test=no
 case "$profile" in
-  ext3-csum-crash|ext4-default-csum-crash) crash_test=yes ;;
+  ext3-csum-crash|ext4-default-csum-crash*) crash_test=yes ;;
 esac
 checks=${HURD_BOOT_CHECKS:-full}
 static_exec=${HURD_BOOT_STATIC_EXEC:-}
@@ -57,16 +68,22 @@ case "$checks" in
 esac
 case "$root_device" in
   initrd|virtio) ;;
+  rumpdisk) [[ $x86 == yes ]] || { printf '%s\n' 'rumpdisk requires an x86 guest' >&2; exit 2; } ;;
   virtio-gpt) partition_table=gpt ;;
   virtio-mbr) partition_table=dos ;;
   *) printf 'Unsupported root device: %s\n' "$root_device" >&2; exit 2 ;;
 esac
+if [[ $x86 == yes && ( $root_device != rumpdisk || -z $static_exec ||
+      ( $checks != recovery && $checks != storage ) ) ]]; then
+  printf '%s\n' 'x86 requires rumpdisk, static exec, and storage or recovery checks' >&2
+  exit 2
+fi
 if [[ $checks == storage ]]; then
-  if [[ -z $static_exec || $root_device != virtio || -n $device_probe ||
+  if [[ -z $static_exec || ( $root_device != virtio && $root_device != rumpdisk ) || -n $device_probe ||
         ( $profile != ext2 && $profile != ext2-1k && $profile != ext3 && $profile != ext3-1k &&
-          $profile != ext3-csum-crash && $profile != ext4-unsupported-feature &&
+          $profile != ext3-csum-crash && $profile != ext4-unsupported-* &&
           $profile != ext4-default* ) ]]; then
-    printf '%s\n' 'Storage checks require a static exec server, a VirtIO root, and a supported ext2, ext3, or ext4 test profile' >&2
+    printf '%s\n' 'Storage checks require static exec, a disk root, and a supported ext2, ext3, or ext4 test profile' >&2
     exit 2
   fi
 fi
@@ -79,7 +96,9 @@ if [[ $profile == ext4-default-1k-bad-directory && $checks != storage ]]; then
   printf '%s\n' 'ext4-default-1k-bad-directory requires HURD_BOOT_CHECKS=storage' >&2
   exit 2
 fi
-if [[ ( $crash_test == yes || $profile == ext4-default-rw* ) && $checks != storage ]]; then
+if [[ ( $crash_test == yes || $profile == ext4-default-rw* ||
+        $profile == ext4-default-inline* || $profile == ext4-default-bigalloc* ) &&
+      $checks != storage ]]; then
   printf '%s requires HURD_BOOT_CHECKS=storage\n' "$profile" >&2
   exit 2
 fi
@@ -140,11 +159,14 @@ filesystem=${profile%%-*}
 root_mode=writable
 reject=
 replay_success=no
+feature_replay=
 case "$profile" in
   ext3-replay|ext4-replay|ext4-replay-64bit|ext4-replay-csum|ext4-replay-csum-64bit|ext4-replay-default|ext4-replay-default-orphan-empty|ext4-replay-default-orphan-active|ext4-replay-default-orphan-empty-log|ext4-replay-default-orphan-tree) replay_success=yes ;;
+  ext4-replay-default-inline|ext4-replay-default-inline-1k|ext4-replay-default-bigalloc|ext4-replay-default-bigalloc-1k) replay_success=yes ;;
 esac
 memory=1G
 features=none,ext_attr,resize_inode,dir_index,sparse_super,large_file
+cluster_options=()
 case "$profile" in
   ext2|ext2-1k) ;;
   ext2-large-device)
@@ -154,7 +176,7 @@ case "$profile" in
     fi ;;
   ext3|ext3-1k|ext3-replay|ext3-replay-invalid|ext3-csum-crash)
     if [[ $root_device == initrd ]]; then
-      printf '%s requires a flush-capable VirtIO root\n' "$profile" >&2
+      printf '%s requires a flush-capable disk root\n' "$profile" >&2
       exit 2
     fi
     features+=,has_journal ;;
@@ -171,9 +193,22 @@ case "$profile" in
   ext4)
     root_mode=readonly
     features+=,has_journal,extent ;;
+  ext4-replay-default-inline|ext4-replay-default-inline-1k|ext4-replay-default-inline-orphan|ext4-replay-default-bigalloc|ext4-replay-default-bigalloc-1k|ext4-replay-default-bigalloc-bad-bitmap)
+    if [[ $root_device == initrd || $checks != recovery ]]; then
+      printf '%s requires recovery checks and a flush-capable disk root\n' "$profile" >&2
+      exit 2
+    fi
+    root_mode=readonly
+    feature_replay=${profile#ext4-replay-default-}
+    features=${feature_replay%%-*}
+    if [[ $features == bigalloc ]]; then
+      cluster_options=(-C 16384 -g 256)
+    else
+      features=inline_data
+    fi ;;
   ext4-replay|ext4-replay-invalid|ext4-replay-64bit|ext4-replay-csum|ext4-replay-csum-invalid|ext4-replay-csum-64bit|ext4-replay-default|ext4-replay-default-invalid|ext4-replay-default-journal-target|ext4-replay-default-bad-bitmap|ext4-replay-default-orphan-*)
     if [[ $root_device == initrd ]]; then
-      printf '%s requires a flush-capable VirtIO root\n' "$profile" >&2
+      printf '%s requires a flush-capable disk root\n' "$profile" >&2
       exit 2
     fi
     root_mode=readonly
@@ -184,29 +219,47 @@ case "$profile" in
     else
       features+=,has_journal,extent
     fi ;;
-  ext4-unsupported-feature) features=extent,64bit,metadata_csum,inline_data ;;
+  ext4-unsupported-feature) features=extent,64bit,metadata_csum,casefold ;;
+  ext4-unsupported-encrypt|ext4-unsupported-verity)
+    features=extent,64bit,metadata_csum,${profile#ext4-unsupported-} ;;
   ext4-mixed)
     root_mode=readonly
     features=^extent,^64bit,metadata_csum ;;
   ext4-default|ext4-default-1k|ext4-default-1k-bad-directory|ext4-dirty|ext4-bad-super-checksum|ext4-bad-group-checksum)
     root_mode=readonly
     features= ;;
-  ext4-default-rw|ext4-default-rw-1k|ext4-default-rw-1k-indexed|ext4-default-rw-2k|ext4-default-csum-crash)
+  ext4-default-inline|ext4-default-inline-1k|ext4-default-inline-invalid)
+    root_mode=readonly
+    features=inline_data ;;
+  ext4-default-bigalloc|ext4-default-bigalloc-1k)
+    root_mode=readonly
+    features=bigalloc
+    cluster_options=(-C 16384 -g 256) ;;
+  ext4-default-rw|ext4-default-rw-1k|ext4-default-rw-1k-indexed|ext4-default-rw-2k|ext4-default-csum-crash|ext4-default-csum-crash-osync)
     features= ;;
+  ext4-default-rw-external|ext4-default-rw-external-1k|ext4-default-rw-external-invalid|ext4-default-csum-crash-external|ext4-default-csum-crash-external-osync)
+    if [[ $checks != storage || ( $root_device != rumpdisk && $root_device != virtio ) ]]; then
+      printf '%s requires storage checks and a rumpdisk or VirtIO root\n' "$profile" >&2
+      exit 2
+    fi
+    features=^has_journal,^orphan_file ;;
   *) printf 'Unsupported boot test profile: %s\n' "$profile" >&2; exit 2 ;;
 esac
 case "$profile" in
   ext3-replay-invalid|ext4-replay-invalid|ext4-replay-default-journal-target) reject='journal replay refused: Invalid argument' ;;
   ext4-replay-csum-invalid|ext4-replay-default-invalid|ext4-replay-default-bad-bitmap) reject='journal replay refused: Bad message' ;;
+  ext4-replay-default-bigalloc-bad-bitmap) reject='journal replay refused: Bad message' ;;
+  ext4-replay-default-inline-orphan) reject='ext4 feature volume requires unsupported orphan cleanup' ;;
   ext4-replay-default-orphan-invalid|ext4-replay-default-orphan-duplicate|ext4-replay-default-orphan-cycle) reject='journal replay refused: Invalid argument' ;;
   ext4-replay-default-orphan-checksum) reject='journal replay refused: Bad message' ;;
   ext4-replay-default-orphan-empty|ext4-replay-default-orphan-active|ext4-replay-default-orphan-empty-log|ext4-replay-default-orphan-tree) ;;
   ext4-replay-default-orphan-*) printf 'Unsupported boot test profile: %s\n' "$profile" >&2; exit 2 ;;
-  ext4-unsupported-feature) reject='unsupported features (compat' ;;
+  ext4-unsupported-*) reject='unsupported features (compat' ;;
   ext4-dirty) reject='extent filesystem needs recovery' ;;
   ext4-bad-super-checksum) reject='ext4 superblock checksum mismatch' ;;
   ext4-bad-group-checksum) reject='ext4 group descriptor 0 checksum mismatch' ;;
   ext4-default-1k-bad-directory) reject='ext4 directory block checksum or structure invalid' ;;
+  ext4-default-rw-external-invalid) reject='invalid external journal: Invalid argument' ;;
 esac
 if [[ $checks == recovery && $profile != ext3-replay* && $profile != ext4-replay* ]]; then
   printf 'HURD_BOOT_CHECKS=recovery requires an ext3 or ext4 journal replay profile\n' >&2
@@ -228,6 +281,10 @@ if [[ $all_slots == 1 || ( $static_boot == yes && $cpus != 1 ) ]]; then
   kernel_args+=' mach-smp=default'
 fi
 case "$arch" in
+  i386|x86_64)
+    machine=(-machine pc -accel "${HURD_BOOT_X86_ACCEL:-tcg}" -display none -serial stdio -nic none)
+    kernel_args+=' console=com0'
+    memory=512M ;;
   aarch64)
     machine=(-machine virt,gic-version=2 -cpu cortex-a53 -nographic)
     if [[ -n $uboot_firmware ]]; then
@@ -269,12 +326,18 @@ if [[ $static_boot == yes ]]; then
   fi
   if [[ $checks == recovery ]]; then
     touch "$root/etc/boot-storage-recovery"
+    if [[ -n $feature_replay ]]; then
+      printf '%s\n' "$features" > "$root/etc/boot-storage-feature-recovery"
+    fi
   fi
   if [[ $crash_test == yes ]]; then
     touch "$root/etc/boot-storage-crash"
   fi
+  if [[ $profile == ext4-default-csum-crash*-osync ]]; then
+    touch "$root/etc/boot-storage-osync"
+  fi
   case "$profile" in
-    ext4-default-rw*|ext4-default-csum-crash) touch "$root/etc/boot-storage-ext4-writable" ;;
+    ext4-default-rw*|ext4-default-csum-crash*) touch "$root/etc/boot-storage-ext4-writable" ;;
     ext4-default*) touch "$root/etc/boot-storage-ext4" ;;
   esac
 else
@@ -303,6 +366,11 @@ if [[ $static_boot == no ]]; then
   install "$root/lib/$loader" "$modules/ld.so.1"
 fi
 install "$hurd_stage/hurd/ext2fs.static" "$modules/ext2fs.static"
+if [[ $root_device == rumpdisk ]]; then
+  for server in pci-arbiter acpi rumpdisk; do
+    install "$hurd_stage/hurd/$server.static" "$modules/$server.static"
+  done
+fi
 
 printf '%s %s %s' "$filesystem" "$root_mode" "$checks" > "$root/etc/boot-core-filesystem"
 if [[ $profile == ext4-default* ]]; then
@@ -328,6 +396,18 @@ if [[ $profile == ext4-default* ]]; then
     printf '%756s' '' | tr ' ' Z
     printf '\0'
   } > "$workdir/block-xattr"
+fi
+if [[ $profile == ext4-default-inline* ]]; then
+  printf 'small inline body\n' > "$root/etc/boot-core-inline-body"
+  printf '%s' '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz' \
+    > "$root/etc/boot-core-inline-tail"
+  touch "$root/etc/boot-storage-inline"
+  if [[ $profile == ext4-default-inline-invalid ]]; then
+    touch "$root/etc/boot-storage-inline-invalid"
+  fi
+fi
+if [[ $profile == ext4-default-bigalloc* ]]; then
+  touch "$root/etc/boot-storage-bigalloc"
 fi
 if [[ $replay_success == yes ]]; then
   printf ' journal-replay' >> "$root/etc/boot-core-filesystem"
@@ -366,14 +446,46 @@ truncate -s "${size_mb}M" "$modules/$image"
 creator=hurd
 inode_size=128
 case "$profile" in
-  ext4-unsupported-feature|ext4-default*|ext4-replay-default*|ext4-mixed|ext4-dirty|ext4-bad-super-checksum|ext4-bad-group-checksum)
+  ext4-unsupported-*|ext4-default*|ext4-replay-default*|ext4-mixed|ext4-dirty|ext4-bad-super-checksum|ext4-bad-group-checksum)
     creator=linux
     inode_size=256 ;;
 esac
 feature_options=()
 if [[ -n $features ]]; then feature_options=(-O "$features"); fi
-mke2fs -q -F -t "$filesystem" -o "$creator" -I "$inode_size" -b "$fs_block_size" "${feature_options[@]}" \
+mke2fs -q -F -t "$filesystem" -o "$creator" -I "$inode_size" -b "$fs_block_size" \
+    "${feature_options[@]}" "${cluster_options[@]}" \
     -d "$root" "$modules/$image"
+journal_image=
+fsck_journal=()
+if [[ $profile == *-external* ]]; then
+  journal_image="$workdir/journal.raw"
+  truncate -s 16M "$journal_image"
+  mke2fs -q -F -b "$fs_block_size" -O journal_dev "$journal_image"
+  root_uuid=$(blkid -p -s UUID -o value "$modules/$image")
+  journal_uuid=$(blkid -p -s UUID -o value "$journal_image")
+  debugfs -w -f - "$modules/$image" > "$workdir/attach-journal.log" 2>&1 <<EOF
+set_super_value journal_uuid $journal_uuid
+feature has_journal
+EOF
+  python3 - "$journal_image" "$fs_block_size" "$root_uuid" <<'PY'
+import struct
+import sys
+import uuid
+
+block_size = int(sys.argv[2])
+offset = (1024 // block_size + 1) * block_size
+with open(sys.argv[1], "r+b") as image:
+    image.seek(offset)
+    header = bytearray(image.read(1024))
+    if struct.unpack_from(">II", header) != (0xC03B3998, 4):
+        raise SystemExit("Expected an external JBD2 v2 superblock")
+    struct.pack_into(">I", header, 0x40, 1)
+    header[0x100:0x110] = uuid.UUID(sys.argv[3]).bytes
+    image.seek(offset)
+    image.write(header)
+PY
+  fsck_journal=(-j "$journal_image")
+fi
 if [[ $profile == ext4-replay-default-orphan-tree ]]; then
   inode=$(dumpe2fs -h "$modules/$image" 2>/dev/null | awk '/^Orphan file inode:/ {print $NF}')
   [[ $inode =~ ^[1-9][0-9]*$ ]]
@@ -438,14 +550,19 @@ PY
     grep -F "(ETB0):$leaf," >> "$workdir/orphan-tree.log"
 fi
 set_journal_features () {
-  local journal_block
-  journal_block=$(debugfs -R 'bmap <8> 0' "$modules/$image" 2>/dev/null)
+  local journal_block journal_path=${journal_image:-$modules/$image}
+  if [[ -n $journal_image ]]; then
+    journal_block=$((1024 / fs_block_size + 1))
+  else
+    journal_block=$(debugfs -R 'bmap <8> 0' "$journal_path" 2>/dev/null)
+  fi
   [[ $journal_block =~ ^[1-9][0-9]*$ ]]
-  python3 - "$modules/$image" "$journal_block" "$1" <<'PY'
+  python3 - "$journal_path" "$journal_block" "$1" "$fs_block_size" <<'PY'
 import struct
 import sys
 
-offset = int(sys.argv[2]) * 4096
+expected_size = int(sys.argv[4])
+offset = int(sys.argv[2]) * expected_size
 with open(sys.argv[1], "r+b") as image:
     image.seek(offset)
     header = bytearray(image.read(1024))
@@ -453,10 +570,10 @@ with open(sys.argv[1], "r+b") as image:
     block_size, _, _, _, start, _, compat, incompat = struct.unpack_from(
         ">8I", header, 12
     )
-    if (magic, kind, block_size, start, compat) != (0xC03B3998, 4, 4096, 0, 0) or (
+    if (magic, kind, block_size, start, compat) != (0xC03B3998, 4, expected_size, 0, 0) or (
         incompat & ~3
     ):
-        raise SystemExit("Expected an empty, unchecksummed internal journal")
+        raise SystemExit("Expected an empty, unchecksummed journal")
     features = int(sys.argv[3], 0)
     struct.pack_into(">I", header, 40, incompat | features)
     if features & 0x10:
@@ -513,6 +630,83 @@ EOF
   fi
 fi
 case "$profile" in
+  ext4-replay-default-inline*|ext4-replay-default-bigalloc*)
+    case "$features" in
+      inline_data) printf '%s' '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWX' > "$workdir/feature-payload" ;;
+      bigalloc) head -c 4096 /dev/zero | tr '\0' R > "$workdir/feature-payload" ;;
+    esac
+    cp --reflink=auto --sparse=always "$modules/$image" "$workdir/checkpointed.ext4"
+    (
+      cd "$workdir"
+      debugfs -w -R 'write feature-payload /etc/replayed-feature' checkpointed.ext4
+      debugfs -R 'stat /etc/replayed-feature' checkpointed.ext4
+    ) > "$workdir/checkpointed.log" 2>&1
+    if [[ $features == inline_data ]]; then
+      grep -Fq 'Size of inline data:' "$workdir/checkpointed.log"
+    else
+      grep -Fxq 'EXTENTS:' "$workdir/checkpointed.log"
+    fi
+    bitmap_targets=$(dumpe2fs -g "$modules/$image" 2>/dev/null |
+      awk -F: '$1 ~ /^[0-9]+$/ { print $5 }' | paste -sd,)
+    targets=$(python3 - "$modules/$image" "$workdir/checkpointed.ext4" \
+      "$workdir/feature-transaction" "$fs_block_size" "$bitmap_targets" "$feature_replay" <<'PY'
+import sys
+
+source, checkpoint, payload, size_arg, bitmaps_arg, profile = sys.argv[1:]
+size = int(size_arg)
+bitmaps = set(map(int, bitmaps_arg.split(",")))
+targets = []
+bitmap_written = False
+with open(source, "rb") as before, open(checkpoint, "rb") as after, open(payload, "wb") as log:
+    for block, original in enumerate(iter(lambda: before.read(size), b"")):
+        updated = after.read(size)
+        if original == updated or block <= 1024 // size:
+            continue
+        if block in bitmaps:
+            if profile == "bigalloc-bad-bitmap" and not bitmap_written:
+                updated = bytes([updated[0] ^ 1]) + updated[1:]
+            bitmap_written = True
+        log.write(updated)
+        targets.append(block)
+if not targets or (profile.startswith("bigalloc") and not bitmap_written):
+    raise SystemExit("Missing feature allocation in checkpointed image")
+print(",".join(map(str, targets)))
+PY
+    )
+    rm -- "$workdir/checkpointed.ext4"
+    set_journal_features 0x13
+    (
+      cd "$workdir"
+      printf 'journal_open\njournal_write -b %s feature-transaction\njournal_close\n' "$targets" |
+        debugfs -w -f - "modules/$image"
+      debugfs -R logdump "modules/$image"
+    ) > "$workdir/journal-fixture.log" 2>&1
+    grep -Fq 'commit block' "$workdir/journal-fixture.log"
+    if [[ $feature_replay == inline-orphan ]]; then
+      orphan_inode=$(debugfs -R 'stat /etc/boot-core-sparse' "$modules/$image" 2>/dev/null |
+        awk '/^Inode:/ {print $2}')
+      [[ $orphan_inode =~ ^[1-9][0-9]*$ ]]
+      debugfs -w -R "set_super_value last_orphan $orphan_inode" "$modules/$image" \
+        >> "$workdir/journal-fixture.log" 2>&1
+    fi
+    if [[ $replay_success == yes ]]; then
+      cp --reflink=auto --sparse=always "$modules/$image" "$workdir/e2fsck-feature.ext4"
+      recovery_status=0
+      e2fsck -fy "$workdir/e2fsck-feature.ext4" > "$workdir/e2fsck-feature.log" 2>&1 || recovery_status=$?
+      (( recovery_status <= 1 ))
+      grep -Fq 'recovering journal' "$workdir/e2fsck-feature.log"
+      debugfs -R 'cat /etc/replayed-feature' "$workdir/e2fsck-feature.ext4" \
+        > "$workdir/e2fsck-feature.actual" 2>> "$workdir/e2fsck-feature.log"
+      cmp "$workdir/feature-payload" "$workdir/e2fsck-feature.actual"
+      rm -- "$workdir/e2fsck-feature.ext4"
+    fi ;;
+  ext4-default-bigalloc*)
+    unwritten_block=$((49152 / fs_block_size))
+    debugfs -w -f - "$modules/$image" <<EOF
+fallocate /etc/boot-core-sparse $unwritten_block $unwritten_block
+set_inode_field /etc/boot-core-sparse size $((49152 + fs_block_size))
+EOF
+    ;;
   ext4|ext4-default*|ext4-bad-super-checksum|ext4-bad-group-checksum)
     unwritten_block=$((4096 / fs_block_size))
     debugfs -w -R "fallocate /etc/boot-core-sparse $unwritten_block $unwritten_block" "$modules/$image" ;;
@@ -664,7 +858,7 @@ stat /etc/boot-core-block-xattr
 EOF
   ) > "$workdir/xattr-fixtures.log" 2>&1
   case "$profile" in
-    ext4-default-rw*|ext4-default-csum-crash)
+    ext4-default-rw*|ext4-default-csum-crash*)
       debugfs -w -f - "$modules/$image" > "$workdir/indirect-fixture.log" 2>&1 <<'EOF'
 cd /etc
 mknod boot-core-indirect p
@@ -677,7 +871,7 @@ EOF
   mapfile -t xattr_blocks < <(sed -n 's/^File ACL: \([0-9]*\).*/\1/p' "$workdir/xattr-fixtures.log")
   [[ ${#xattr_blocks[@]} == 2 && ${xattr_blocks[0]} == 0 && ${xattr_blocks[1]} != 0 ]]
   rebuild_status=0
-  e2fsck -fyD "$modules/$image" > "$workdir/index-rebuild.log" 2>&1 || rebuild_status=$?
+  e2fsck -fyD "${fsck_journal[@]}" "$modules/$image" > "$workdir/index-rebuild.log" 2>&1 || rebuild_status=$?
   if ((rebuild_status > 1)); then
     cat "$workdir/index-rebuild.log" >&2
     exit "$rebuild_status"
@@ -687,6 +881,46 @@ EOF
   if [[ $profile == ext4-default-rw-1k-indexed ]]; then
     grep -Eq 'Indirect levels:[[:space:]]+1$' "$workdir/htree.log"
   fi
+fi
+if [[ $profile == ext4-default-inline* ]]; then
+  inline_inode=$(debugfs -R 'stat /etc/boot-core-inline-tail' "$modules/$image" 2>/dev/null |
+    sed -n 's/^Inode: \([0-9]*\).*/\1/p')
+  [[ $inline_inode =~ ^[1-9][0-9]*$ ]]
+  python3 - "$workdir/inline-dir-tail" "$inline_inode" <<'PY'
+import struct
+import sys
+
+name = b'tail-entry'
+record = struct.pack('<IHBB', int(sys.argv[2]), 24, len(name), 1)
+with open(sys.argv[1], 'wb') as out:
+    out.write(record + name.ljust(16, b'\0'))
+PY
+  (
+    cd "$workdir"
+    debugfs -w -f - "modules/$image" <<'EOF'
+mkdir /etc/boot-core-inline-dir
+write /dev/null /etc/boot-core-inline-dir/first
+ea_set -f inline-dir-tail /etc/boot-core-inline-dir system.data
+set_inode_field /etc/boot-core-inline-dir size 84
+set_inode_field /etc/boot-core-inline-tail links_count 2
+stat /etc/boot-core-inline-dir
+stat /etc/boot-core-inline-tail
+stat /etc/boot-core-inline-body
+EOF
+  ) > "$workdir/inline-fixture.log" 2>&1
+  [[ $(grep -c 'Flags: 0x10000000$' "$workdir/inline-fixture.log") == 3 ]]
+  grep -Fq 'system.data (24)' "$workdir/inline-fixture.log"
+  grep -Fq 'system.data (38)' "$workdir/inline-fixture.log"
+  grep -Fq 'system.data (0)' "$workdir/inline-fixture.log"
+  if [[ $profile == ext4-default-inline-invalid ]]; then
+    e2fsck -fn "$modules/$image" > "$workdir/inline-fixture-fsck.log" 2>&1
+    debugfs -w -R 'set_inode_field /etc/boot-core-inline-body size 61' "$modules/$image" \
+      > "$workdir/inline-corruption.log" 2>&1
+  fi
+fi
+if [[ $profile == ext4-default-rw-external-invalid ]]; then
+  dd if=/dev/zero of="$journal_image" bs=1 count=16 \
+    seek="$(((1024 / fs_block_size + 1) * fs_block_size + 256))" conv=notrunc status=none
 fi
 if [[ $profile == ext4-default-1k-bad-directory ]]; then
   directory_block=$(debugfs -R 'bmap /etc/boot-core-indexed 1' "$modules/$image" 2>/dev/null)
@@ -773,15 +1007,17 @@ fi
   if [[ $root_device == initrd ]]; then
     printf '%s %s\n' "$image" '$(root-disk=ramdisk-create)'
     root_name='${root-disk}'
+  elif [[ $root_device == rumpdisk ]]; then
+    root_name=wd0
   else
     root_name=vd0
     if [[ -n $partition_table ]]; then
       root_name=vd0s1
     fi
   fi
-  if [[ $static_boot == yes ]]; then
+  if [[ $static_boot == yes && $x86 == no ]]; then
     printf '%s\n' '/hurd/exec.static $(exec-task=task-create)'
-  else
+  elif [[ $static_boot == no ]]; then
     printf '/lib/%s %s\n' "$loader" '/hurd/exec $(exec-task=task-create)'
   fi
   mount_option=
@@ -790,10 +1026,27 @@ fi
     if [[ $root_mode == readonly ]]; then
       mount_option+='=readonly'
     fi
-  elif [[ $root_mode == readonly ]]; then
+  elif [[ $root_mode == readonly && $profile != ext4-default-inline* &&
+          $profile != ext4-default-bigalloc* ]]; then
     mount_option=' --readonly'
   fi
-  printf '/hurd/ext2fs.static --multiboot-command-line=${kernel-command-line} --host-priv-port=${host-port} --device-master-port=${device-port} --exec-server-task=${exec-task} --kernel-task=${kernel-task}%s -T typed device:%s $(task-create) $(task-resume)\n' "$mount_option" "$root_name"
+  if [[ -n $journal_image ]]; then
+    if [[ $root_device == rumpdisk ]]; then
+      mount_option+=' --journal-store=device:wd1'
+    else
+      mount_option+=' --journal-store=device:vd1'
+    fi
+  fi
+  if [[ $root_device == rumpdisk ]]; then
+    printf '%s\n' \
+      '/hurd/pci-arbiter.static --host-priv-port=${host-port} --device-master-port=${device-port} --next-task=${acpi-task} $(pci-task=task-create) $(task-resume)' \
+      '/hurd/acpi.static --next-task=${disk-task} $(acpi-task=task-create)' \
+      '/hurd/rumpdisk.static --next-task=${fs-task} $(disk-task=task-create)'
+    printf '/hurd/ext2fs.static --multiboot-command-line=${kernel-command-line} --exec-server-task=${exec-task}%s -T typed device:%s $(fs-task=task-create)\n' "$mount_option" "$root_name"
+    printf '%s\n' '/hurd/exec.static $(exec-task=task-create)'
+  else
+    printf '/hurd/ext2fs.static --multiboot-command-line=${kernel-command-line} --host-priv-port=${host-port} --device-master-port=${device-port} --exec-server-task=${exec-task} --kernel-task=${kernel-task}%s -T typed device:%s $(task-create) $(task-resume)\n' "$mount_option" "$root_name"
+  fi
 } > "$modules/boot.script"
 
 members=(boot.script)
@@ -806,11 +1059,33 @@ else
   members+=(ld.so.1)
 fi
 members+=(ext2fs.static)
-(
+build_boot_modules () (
   cd "$modules"
+  if [[ $x86 == yes ]]; then
+    local iso_dir="$workdir/iso" script_line module
+    local -a words
+    mkdir -p -- "$iso_dir/boot/grub"
+    cp -- "$kernel" "$iso_dir/boot/gnumach"
+    {
+      printf 'set timeout=0\nmultiboot /boot/gnumach %s root=device:wd0\n' "$kernel_args"
+      while IFS= read -r script_line; do
+        read -ra words <<< "$script_line"
+        module=${words[0]##*/}
+        cp -- "$module" "$iso_dir/boot/$module"
+        printf 'module /boot/%s %s' "$module" "${module%.static}"
+        printf " '%s'" "${words[@]:1}"
+        printf '\n'
+      done < boot.script
+      printf 'boot\n'
+    } > "$iso_dir/boot/grub/grub.cfg"
+    grub-mkrescue -d "${GRUB_PC_MODULES:-/usr/lib/grub/i386-pc}" \
+      -o "$workdir/boot.iso" "$iso_dir" > "$workdir/grub.log" 2>&1
+    return
+  fi
   printf '%s\n' "${members[@]}" |
     cpio --quiet --create --format=newc > "$workdir/boot.cpio"
 )
+build_boot_modules
 
 disk=()
 disk_digest=
@@ -874,6 +1149,7 @@ attach_disk () {
   fi
   disk+=(-drive "if=none,id=$id,format=raw,file=${path//,/,,}$options")
   case "$arch" in
+    i386|x86_64) disk+=(-device "ide-hd,drive=$id,bus=ide.0") ;;
     aarch64|riscv64) disk+=(-device "virtio-blk-device,drive=$id") ;;
     loongarch64|mips64el)
       if [[ -n $uefi_firmware ]]; then
@@ -935,6 +1211,13 @@ else
       dd of="$disk_image" bs=512 seek="$slice_end" conv=notrunc status=none
   fi
   attach_disk root "$disk_image"
+  journal_digest=
+  if [[ -n $journal_image ]]; then
+    attach_disk journal "$journal_image"
+    if [[ -n $reject ]]; then
+      journal_digest=$(sha256sum < "$journal_image")
+    fi
+  fi
   if [[ -n $partition_table ]]; then
     if [[ -n $firmware_boot ]]; then
       build_boot_partition
@@ -949,13 +1232,29 @@ else
   fi
 fi
 status=0
-qemu=(timeout "${HURD_BOOT_TIMEOUT:-25s}" "qemu-system-$arch" "${machine[@]}"
+crash_stopped=no
+qemu=(timeout "${HURD_BOOT_TIMEOUT:-25s}" "qemu-system-$emulator" "${machine[@]}"
       -m "$memory" -smp "$cpus" -monitor none -no-reboot)
-if [[ -z $firmware_boot ]]; then
+if [[ $x86 == yes ]]; then
+  qemu+=(-cdrom "$workdir/boot.iso" -boot d)
+elif [[ -z $firmware_boot ]]; then
   qemu+=(-kernel "$kernel" -append "$kernel_args" -initrd "$workdir/boot.cpio")
 fi
 qemu+=("${disk[@]}")
-if [[ -n $device_probe ]]; then
+if [[ $crash_test == yes ]]; then
+  "${qemu[@]}" > "$workdir/serial.log" 2>&1 &
+  qemu_pid=$!
+  while kill -0 "$qemu_pid" 2>/dev/null; do
+    if grep -Fq 'Hurd bootstrap storage journal committed' "$workdir/serial.log"; then
+      if kill -KILL -- "-$qemu_pid" 2>/dev/null; then
+        crash_stopped=yes
+      fi
+      break
+    fi
+    sleep 0.05
+  done
+  wait "$qemu_pid" 2>/dev/null || status=$?
+elif [[ -n $device_probe ]]; then
   mkfifo "$workdir/serial.in"
   exec {serial_input}<>"$workdir/serial.in"
   "${qemu[@]}" -nic none <&"$serial_input" > "$workdir/serial.log" 2>&1 &
@@ -973,21 +1272,33 @@ else
   "${qemu[@]}" > "$workdir/serial.log" 2>&1 || status=$?
 fi
 tail -35 "$workdir/serial.log"
-if [[ $status != 0 && $status != 124 ]]; then
+if [[ $status != 0 && $status != 124 && ( $crash_stopped != yes || $status != 137 ) ]]; then
   exit "$status"
+fi
+if [[ $crash_test == yes && $crash_stopped != yes ]]; then
+  printf 'QEMU did not reach the crash point before shutdown\n' >&2
+  exit 1
 fi
 if [[ -n $firmware_boot ]] && ! grep -Fq "$firmware_handoff" "$workdir/serial.log"; then
   printf 'Missing firmware loader handoff for %s\n' "$firmware_boot" >&2
   exit 1
 fi
 if [[ $root_device != initrd ]]; then
-  grep -Fq 'vd0: VirtIO block' "$workdir/serial.log"
+  if [[ $root_device == rumpdisk ]]; then
+    grep -Fq 'wd0: <QEMU HARDDISK>' "$workdir/serial.log"
+  else
+    grep -Fq 'vd0: VirtIO block' "$workdir/serial.log"
+  fi
   if [[ -n $partition_table && $(slice_guard) != "$slice_guard_digest" ]]; then
     printf 'VirtIO root writes escaped the filesystem partition\n' >&2
     exit 1
   fi
   if [[ -n $disk_digest && $(sha256sum < "$disk_image") != "$disk_digest" ]]; then
     printf 'Read-only or rejected root image changed on disk\n' >&2
+    exit 1
+  fi
+  if [[ -n $journal_digest && $(sha256sum < "$journal_image") != "$journal_digest" ]]; then
+    printf 'Rejected external journal changed on disk\n' >&2
     exit 1
   fi
 fi
@@ -1015,7 +1326,7 @@ case "$profile" in
   ext3-unsupported-journal)
     grep -Fq 'mounted read-only because the journal uses an unsupported format' "$workdir/serial.log"
     ! grep -Fq 'journaling enabled on' "$workdir/serial.log" || exit 1 ;;
-  ext4-default-rw*|ext4-default-csum-crash)
+  ext4-default-rw*|ext4-default-csum-crash*)
     grep -Fq 'journaling enabled on' "$workdir/serial.log" ;;
 esac
 
@@ -1035,6 +1346,9 @@ if [[ $checks == recovery ]]; then
 elif [[ $checks == storage ]]; then
   if [[ $crash_test == yes ]]; then
     required+=('Hurd bootstrap storage journal committed')
+    if [[ $profile == ext4-default-csum-crash*-osync ]]; then
+      required+=('Hurd O_SYNC overwrite completed')
+    fi
   else
     required+=('Hurd bootstrap storage checks passed')
   fi
@@ -1046,6 +1360,10 @@ fi
 if [[ $profile == ext4-default* ]]; then
   required+=('Hurd ext4 metadata passed')
 fi
+case "$profile" in
+  ext4-default-inline*) required+=('Hurd ext4 inline data passed') ;;
+  ext4-default-bigalloc*) required+=('Hurd ext4 bigalloc passed') ;;
+esac
 if [[ $profile == ext4-mixed ]]; then
   required+=('Hurd ext4 mixed mapping passed')
 fi
@@ -1126,9 +1444,19 @@ if [[ $result == 0 && $root_device != initrd ]]; then
     dumpe2fs -h "$modules/$image" > "$workdir/dirty-superblock.log" 2>&1
     grep -Eq '^Filesystem features:.*[[:space:]]needs_recovery([[:space:]]|$)' \
       "$workdir/dirty-superblock.log"
+    logdump=logdump
+    journal_header="$workdir/dirty-superblock.log"
+    recovery_journal=()
+    if [[ -n $journal_image ]]; then
+      journal_header="$workdir/dirty-journal.log"
+      dumpe2fs -h "$journal_image" > "$journal_header" 2>&1
+      logdump="logdump -f journal.raw"
+      recovery_journal=(-j "$workdir/e2fsck-journal.raw")
+      cp --reflink=auto --sparse=always "$journal_image" "${recovery_journal[1]}"
+    fi
     grep -Eq '^Journal features:.*[[:space:]]journal_checksum_v3([[:space:]]|$)' \
-      "$workdir/dirty-superblock.log"
-    debugfs -R logdump "$modules/$image" > "$workdir/journal-committed.log" 2>&1
+      "$journal_header"
+    (cd "$workdir"; debugfs -R "$logdump" "modules/$image") > "$workdir/journal-committed.log" 2>&1
     grep -Fq 'commit block' "$workdir/journal-committed.log"
     if [[ $filesystem == ext3 ]]; then
       grep -Fq 'revoke table' "$workdir/journal-committed.log"
@@ -1142,9 +1470,8 @@ if [[ $result == 0 && $root_device != initrd ]]; then
       cd "$modules"
       sed 's/ -T typed device:/ --replay-journal=readonly -T typed device:/' boot.script > boot.script.replay
       mv -- boot.script.replay boot.script
-      printf '%s\n' "${members[@]}" |
-        cpio --quiet --create --format=newc > "$workdir/boot.cpio"
     )
+    build_boot_modules
     status=0
     "${qemu[@]}" > "$workdir/hurd-replay.log" 2>&1 || status=$?
     if [[ $status != 0 && $status != 124 ]] ||
@@ -1155,29 +1482,33 @@ if [[ $result == 0 && $root_device != initrd ]]; then
       exit 1
     fi
     recovery_status=0
-    e2fsck -y "$replay_image" > "$workdir/e2fsck-replay.log" 2>&1 || recovery_status=$?
+    e2fsck -y "${recovery_journal[@]}" "$replay_image" > "$workdir/e2fsck-replay.log" 2>&1 || recovery_status=$?
     if (( recovery_status > 1 )) || ! grep -Fq 'recovering journal' "$workdir/e2fsck-replay.log"; then
       cat "$workdir/e2fsck-replay.log" >&2
       exit 1
     fi
-    if ! e2fsck -fn "$replay_image" > "$workdir/e2fsck-after-replay.log" 2>&1; then
+    if ! e2fsck -fn "${recovery_journal[@]}" "$replay_image" > "$workdir/e2fsck-after-replay.log" 2>&1; then
       cat "$workdir/e2fsck-after-replay.log" >&2
       exit 1
     fi
     debugfs -R 'cat /tmp/boot-core-write' "$replay_image" \
       > "$workdir/e2fsck-replay-data" 2> "$workdir/e2fsck-replay-data.log"
-    printf 'extent fixture\n\0' | cmp - "$workdir/e2fsck-replay-data"
+    printf 'synced fixture\n\0' | cmp - "$workdir/e2fsck-replay-data"
   fi
   if [[ $root_mode == writable ]]; then
     debugfs -R 'cat /tmp/boot-core-write' "$modules/$image" \
       > "$workdir/persisted.bin" 2> "$workdir/persisted.log"
-    if ! printf 'extent fixture\n\0' | cmp - "$workdir/persisted.bin"; then
+    payload='extent fixture'
+    if [[ $crash_test == yes ]]; then
+      payload='synced fixture'
+    fi
+    if ! printf '%s\n\0' "$payload" | cmp - "$workdir/persisted.bin"; then
       printf 'Root filesystem write did not persist\n' >&2
       exit 1
     fi
   fi
   case "$profile" in
-    ext4-default-rw*|ext4-default-csum-crash)
+    ext4-default-rw*|ext4-default-csum-crash*)
       (cd "$workdir"; debugfs -R 'ea_get -f persisted-xattr /etc/boot-core-inline-xattr gnu.translator' \
         "modules/$image") > "$workdir/persisted-xattr.log" 2>&1
       cp "$workdir/block-xattr" "$workdir/expected-xattr"
@@ -1190,7 +1521,7 @@ if [[ $result == 0 && $root_device != initrd ]]; then
       debugfs -R 'cat /etc/boot-core-sparse' "$modules/$image" \
         > "$workdir/persisted-extents.bin" 2> "$workdir/persisted-extents.log"
       dd if="$workdir/persisted-extents.bin" bs=1 skip=4096 count=15 status=none |
-        cmp -n 15 "$workdir/persisted.bin" -
+        cmp <(printf 'extent fixture\n') -
       debugfs -R 'stat /etc/boot-core-indexed/renamed-entry' "$modules/$image" \
         > "$workdir/persisted-directory.log" 2>&1
       grep -Eq '^Inode: [1-9][0-9]*' "$workdir/persisted-directory.log"
@@ -1203,7 +1534,11 @@ if [[ $result == 0 && $root_device != initrd ]]; then
       cmp <(printf 'indirect block\n\0') \
         <(dd if="$workdir/persisted-indirect.bin" bs="$fs_block_size" skip=12 status=none) ;;
   esac
-  if [[ $replay_success == yes ]]; then
+  if [[ $replay_success == yes && -n $feature_replay ]]; then
+    debugfs -R 'cat /etc/replayed-feature' "$modules/$image" \
+      > "$workdir/replayed.bin" 2> "$workdir/replayed.log"
+    cmp "$workdir/feature-payload" "$workdir/replayed.bin"
+  elif [[ $replay_success == yes ]]; then
     debugfs -R 'cat /etc/boot-core-sparse' "$modules/$image" \
       > "$workdir/replayed.bin" 2> "$workdir/replayed.log"
     if ! cmp -n 4096 "$workdir/journal-payload" "$workdir/replayed.bin"; then
@@ -1248,8 +1583,8 @@ if [[ $result == 0 && $root_device != initrd ]]; then
     fi
   fi
   case "$profile" in
-    ext3-dirty|ext3-unsupported-journal) ;;
-    *) if ! e2fsck -fn "$modules/$image" > "$workdir/fsck.log" 2>&1; then
+    ext3-dirty|ext3-unsupported-journal|ext4-default-inline-invalid) ;;
+    *) if ! e2fsck -fn "${fsck_journal[@]}" "$modules/$image" > "$workdir/fsck.log" 2>&1; then
          cat "$workdir/fsck.log" >&2
          exit 1
        fi ;;
