@@ -47,20 +47,88 @@ order. No network backend is used by the device suite.
 On AArch64, run the recovery profiles against a flush-capable VirtIO disk:
 
 ```sh
-for profile in ext3-replay ext4-replay ext4-replay-invalid \
-               ext4-replay-csum ext4-replay-csum-invalid ext4-replay-csum-64bit; do
-    HURD_BOOT_ROOT=virtio HURD_BOOT_CHECKS=filesystem \
+for profile in ext3-replay ext3-replay-invalid ext4-replay ext4-replay-invalid \
+               ext4-replay-64bit ext4-replay-csum ext4-replay-csum-invalid \
+               ext4-replay-csum-64bit ext4-replay-default \
+               ext4-replay-default-invalid ext4-replay-default-journal-target \
+               ext4-replay-default-bad-bitmap ext4-replay-default-orphan-empty \
+               ext4-replay-default-orphan-active ext4-replay-default-orphan-empty-log \
+               ext4-replay-default-orphan-tree \
+               ext4-replay-default-orphan-invalid ext4-replay-default-orphan-duplicate \
+               ext4-replay-default-orphan-checksum ext4-replay-default-orphan-cycle; do
+    HURD_BOOT_ROOT=virtio HURD_BOOT_CHECKS=recovery \
+        HURD_BOOT_STATIC_EXEC="$static_exec" \
         bash "$src/fstests/boot-core.sh" aarch64 "$kernel" "$stage" \
-        "$sysroot" "$out/boot-core" "$out/recovery" "$profile" || exit
+        "$sysroot" "$out/boot-storage" "$out/recovery" "$profile" || exit
 done
 ```
 
 The success profiles verify persisted data, a cleared recovery flag and a clean
 `e2fsck -fn`. The invalid profiles require refusal without changing the image.
-The 64-bit journal profile uses CRC32C v3 and proves that a wide revoke record
-suppresses an older block write. The filesystem itself still uses 32-bit block
-numbers. This is opt-in recovery of supported internal journals; it does not
-enable ext4 writes after recovery or replay of default `metadata_csum` images.
+`HURD_BOOT_CHECKS=recovery` checks the translator's replay or refusal and
+inspects the resulting disk. With a static exec server, the storage probe
+also checks that a recovered filesystem refuses writes.
+The wide CRC32C v3 journal profile verifies that a wide revoke record suppresses
+an older block write. The default-format profiles use a multi-group ext4 image
+with `metadata_csum`, `64bit` and `flex_bg`. They exercise replay, CRC32C
+rejection, refusal to overwrite the internal journal and refusal to replay a
+valid JBD2 transaction containing a bitmap with a stale ext4 checksum. The
+orphan file profiles verify that recovery clears `orphan_present`, frees a
+deleted inode and frees extents past a linked inode's persisted end of file.
+They also exercise recovery with an empty journal and a second read-only boot,
+and check rejection of bad orphan block checksums, invalid inode numbers,
+duplicate entries and a cyclic legacy orphan list.
+Use `--replay-journal` on writable storage to replay before mounting, or
+`--replay-journal=readonly` to replay before mounting read-only. Both need a
+writable store that supports flushing. Filesystem block numbers are limited
+to 32 bits. Orphan-file recovery checks its extent tree, including external
+extent nodes. Linked orphan recovery handles regular files; on extent
+filesystems the recovered inodes must use extents.
+
+### Bootstrap storage
+
+For AArch64, build `boot-storage.c` with the GNU/Hurd compiler and `-static`,
+and supply a statically linked Hurd `exec` and the staged `ext2fs.static`.
+The probe serves as `/hurd/startup` and reports through `mach_print`.
+
+```sh
+"$tool_prefix-gcc" --sysroot="$sysroot" -Wall -Wextra -O2 -static \
+    "$src/fstests/boot-storage.c" -o "$out/boot-storage"
+for profile in ext2 ext2-1k ext3 ext3-1k ext3-csum-crash \
+    ext4-default ext4-default-1k ext4-default-1k-bad-directory \
+    ext4-default-rw ext4-default-rw-1k ext4-default-rw-1k-indexed \
+    ext4-default-rw-2k ext4-default-csum-crash ext4-unsupported-feature; do
+    HURD_BOOT_STATIC_EXEC="$static_exec" HURD_BOOT_ROOT=virtio \
+        HURD_BOOT_CHECKS=storage bash "$src/fstests/boot-core.sh" aarch64 \
+        "$kernel" "$stage" "$sysroot" "$out/boot-storage" "$out/storage" "$profile" || exit
+done
+```
+
+The clean writable profiles exercise sparse writes, truncation, rename, hard
+links, I/O on an unlinked open file, and a read-only remount. They then remount
+writable, mutate a directory, and return to read-only for the host check. Set
+`HURD_BOOT_CPUS=4` to run with four vCPUs in Mach's default processor set.
+The probe verifies the available CPU count before accessing the fixture.
+
+The crash profiles stop the guest after `fsync`, with CRC32C v3 journal
+commits on disk and the final file absent before replay. They leave two open,
+unlinked files on the legacy orphan list. The ext3 fixture also checks for a
+wide revoke. Hurd and `e2fsck` each replay a copy of the crash image. The probe
+checks the recovered data and read-only access after Hurd's replay. The host
+compares the recovered file and checks both images with `e2fsck -fn`.
+The `ext4-default` and `ext4-default-1k` profiles exercise extent data and
+holes, indexed directory lookup and enumeration, and inline and external
+translator attributes. They check that file creation returns `EROFS` and that
+the image remains byte-for-byte unchanged. The writable ext4 profiles also
+check writes into unwritten extents, updates to indexed directories, and
+migration and removal of translator attributes. The translator converts a
+supported HTree directory to a checksummed linear directory before mutation;
+it does not maintain Linux's hash tree on write.
+The 1 KiB indexed profile includes an HTree with an internal index level.
+The bad-directory profile corrupts the checksum of the second block on a
+shared directory page and checks that the translator rejects it.
+The unsupported-feature profile checks that `inline_data` is rejected
+without changing the image.
 
 ### Strict SMP
 
@@ -174,12 +242,37 @@ Mach fixed the exception return path, which had checked the BSP's AST entry
 instead of the current CPU's. Both retests with the relinked kernel passed
 worker exit/join and processor-set cleanup as well as the device checks.
 
+### Current EXT Read/Write Coverage
+
+The Hurd `ext2fs` translator runs in user space above GNU Mach. The following
+writable profiles are separate from the earlier read-only ext4 baseline:
+
+| Format | AArch64 / 4 vCPU / VirtIO coverage |
+| --- | --- |
+| ext2 | 1 and 4 KiB read/write, sparse writes, remount and host filesystem check |
+| ext3 | 1 and 4 KiB read/write with an internal journal; CRC32C crash/replay test |
+| ext4 | 1, 2 and 4 KiB read/write with an internal journal; extent and indirect files, unwritten extents, indexed directories and translator attributes |
+
+The runner verifies persisted data and checks the resulting images with
+`e2fsck -fn`. Crash tests verify that both the translator and `e2fsck` recover
+the committed fixture. The tested ext4 format includes `metadata_csum`,
+`flex_bg` and `64bit` group descriptors with 32-bit block numbers.
+
 ## Limits
 
 The current UART and block paths are polled. This matrix does not validate
 UART or block interrupts, per-CPU timer delivery, interrupt routing, MSI/MSI-X,
 or general PCI enumeration by `pci-arbiter`. It does not exercise networking
 (`rumpnet`, `pfinet`, or `lwip`), other storage controllers (`rumpdisk`, AHCI,
-NVMe or SCSI), USB, input, graphics, audio, or physical devices. Passing the
-`ext4-default` profile means a supported clean filesystem can be read, not that
-it can be written or recovered.
+NVMe or SCSI), USB, input, graphics, audio, or physical devices.
+
+The `ext4-default` profile intentionally mounts read-only; use
+`ext4-default-rw*` and the recovery profiles to test writes and replay.
+The translator supports 1, 2 and 4 KiB filesystem blocks and does not support
+external journals, block numbers above 32 bits, or optional formats such as
+`inline_data`, `bigalloc`, `encrypt`, and `verity`. Writable journaled mounts
+need a store that can flush the journal. Extent filesystems without a journal
+are read-only. Stores exposing logical sectors larger than 1 KiB are not
+supported. The journal protects metadata in writeback mode: ordinary file
+data is not journaled, and asynchronous data writes are not ordered against
+metadata commits. This is not full Linux ext4 feature or durability parity.
