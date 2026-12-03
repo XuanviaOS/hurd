@@ -157,17 +157,27 @@ The last argument selects the filesystem profile:
   ext4-bad-group-checksum: rejects an invalid group descriptor checksum.
   ext4-dirty: rejects an extent filesystem with a committed transaction
         awaiting journal recovery.
-  ext4-unsupported-feature: rejects a filesystem with inline_data enabled.
+  ext4-default-inline and ext4-default-inline-1k: read files and directories
+        stored inside Linux-format inodes; reject writes.
+  ext4-default-bigalloc and ext4-default-bigalloc-1k: read cluster-allocated
+        extent files, including holes and unwritten extents; reject writes.
+  ext4-replay-default-inline and ext4-replay-default-bigalloc (also -1k):
+        replay a checksummed transaction and mount read-only.
+  ext4-unsupported-feature: rejects a filesystem with casefold enabled.
 
-Checksummed ext4 profiles use Linux-format inodes on clean, read-only
-extent filesystems.  The 64bit feature supports 64-byte group descriptors within
-the translator's 32-bit block address range.  Features such as bigalloc,
-inline_data, encryption, and external journals are unsupported.  The
-tested defaults come from e2fsprogs 1.47.2 and may vary with mkfs settings.
-An extent filesystem that needs journal recovery must be recovered
-before it can be mounted by this translator.  ext3 replay is opt-in and
-limited to supported internal journals without journal checksums; other
-unclean ext3 journals require external recovery before writable use.
+Checksummed ext4 profiles use Linux-format inodes.  The 64bit feature
+supports 64-byte group descriptors within the translator's 32-bit block
+address range.  Checksummed inline_data and bigalloc filesystems mount
+read-only after supported journal replay; recovery requiring orphan inode
+cleanup is not supported on those volumes.  Encryption and verity are
+unsupported.  The tested defaults come from e2fsprogs 1.47.2
+and may vary with mkfs settings.
+Supported ext3/ext4 journals include internal journals and single-user
+external JBD2 journals supplied with --journal-store=TYPE:NAME.  For
+supported dirty filesystems, --replay-journal opts into recovery before
+mounting; otherwise use e2fsck offline.  The journal protects metadata;
+ordinary file data is not journaled.  See fstests/README.boot-devices.md
+for disk requirements and the i386 and x86-64 QEMU tests.
 On stores that cannot flush, a supported ext3 filesystem is mounted
 read-only.  If an active journal loses that guarantee, the translator stops
 rather than acknowledging a commit or clearing the recovery flag.

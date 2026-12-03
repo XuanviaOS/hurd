@@ -68,6 +68,14 @@ The success profiles verify persisted data, a cleared recovery flag and a clean
 `HURD_BOOT_CHECKS=recovery` checks the translator's replay or refusal and
 inspects the resulting disk. With a static exec server, the storage probe
 also checks that a recovered filesystem refuses writes.
+The `ext4-replay-default-inline` and `ext4-replay-default-bigalloc` profiles
+and their `-1k` variants replay an e2fsprogs-generated CRC32C v3 transaction
+that creates a file. Each profile checks the resulting file against a copy
+replayed by `e2fsck`; the bigalloc case also exercises a changed cluster
+bitmap and free-space counts on a multi-group image. The
+`ext4-replay-default-inline-orphan` and
+`ext4-replay-default-bigalloc-bad-bitmap` profiles require rejection before
+any disk changes. On x86, use the setup below with `HURD_BOOT_CHECKS=recovery`.
 The wide CRC32C v3 journal profile verifies that a wide revoke record suppresses
 an older block write. The default-format profiles use a multi-group ext4 image
 with `metadata_csum`, `64bit` and `flex_bg`. They exercise replay, CRC32C
@@ -110,7 +118,40 @@ writable, mutate a directory, and return to read-only for the host check. Set
 `HURD_BOOT_CPUS=4` to run with four vCPUs in Mach's default processor set.
 The probe verifies the available CPU count before accessing the fixture.
 
-The crash profiles stop the guest after `fsync`, with CRC32C v3 journal
+On x86, use a Hurd sysroot with static `pci-arbiter`, `acpi` and `rumpdisk`
+servers, a GRUB PC setup, and the same static `exec` and storage probe.
+Use a GNU/Hurd compiler that selects the Hurd static startup files.
+The i386 and x86-64 runs use QEMU's PIIX IDE controller and check all four
+vCPUs, mounted filesystem I/O and the final image for each writable profile.
+Set `arch` to match the kernel and sysroot (`i386` or `x86_64`).
+
+```sh
+for profile in ext2 ext3 ext4-default-rw ext4-default-csum-crash \
+    ext4-default-csum-crash-osync \
+    ext4-default-rw-external ext4-default-rw-external-1k \
+    ext4-default-rw-external-invalid ext4-default-csum-crash-external \
+    ext4-default-csum-crash-external-osync; do
+    HURD_BOOT_ROOT=rumpdisk HURD_BOOT_X86_ACCEL=kvm HURD_BOOT_CPUS=4 \
+        HURD_BOOT_STATIC_EXEC="$static_exec" HURD_BOOT_CHECKS=storage \
+        bash "$src/fstests/boot-core.sh" "$arch" "$kernel" "$stage" \
+        "$sysroot" "$out/boot-storage" "$out/storage-x86" "$profile" || exit
+done
+```
+
+The external-journal profiles attach a second disk, testing 4 KiB and 1 KiB
+writes, refusal of a mismatched journal without changing either image, and
+CRC32C crash replay. Pass `--journal-store=TYPE:NAME` to `ext2fs` for a
+filesystem already configured with an external journal, e.g.
+`--journal-store=device:wd1`. The filesystem and journal must be distinct,
+non-overlapping stores held exclusively by this translator. The journal must
+use the same block size and be assigned exclusively to the filesystem; the
+translator checks both UUIDs and the JBD2 user list. Both stores must support
+cache flush for writable mounts or replay that changes the disks. Do not
+mount either store elsewhere while the translator is running.
+
+The crash profiles kill QEMU after the guest reports completing `fsync` or,
+in the `-osync` profiles, overwriting an allocated block via `O_SYNC` without
+another `fsync` or closing the file. They check for CRC32C v3 journal
 commits on disk and the final file absent before replay. They leave two open,
 unlinked files on the legacy orphan list. The ext3 fixture also checks for a
 wide revoke. Hurd and `e2fsck` each replay a copy of the crash image. The probe
@@ -127,8 +168,16 @@ it does not maintain Linux's hash tree on write.
 The 1 KiB indexed profile includes an HTree with an internal index level.
 The bad-directory profile corrupts the checksum of the second block on a
 shared directory page and checks that the translator rejects it.
-The unsupported-feature profile checks that `inline_data` is rejected
-without changing the image.
+The `ext4-default-inline` and `ext4-default-inline-1k` profiles test inline
+regular files and directories, including the `system.data` continuation in
+the inode's xattr area. `ext4-default-inline-invalid` checks that a
+checksummed inode with an invalid inline size fails lookup. The
+`ext4-default-bigalloc` and `ext4-default-bigalloc-1k` profiles test extent
+reads, holes, and unwritten extents on multi-group volumes with 16 KiB clusters. These
+feature-enabled mounts must reject writable remounts and leave the disk
+unchanged. The `ext4-unsupported-feature` (casefold),
+`ext4-unsupported-encrypt`, and `ext4-unsupported-verity` profiles check
+rejection without changing the disk image.
 
 ### Strict SMP
 
@@ -255,24 +304,36 @@ writable profiles are separate from the earlier read-only ext4 baseline:
 
 The runner verifies persisted data and checks the resulting images with
 `e2fsck -fn`. Crash tests verify that both the translator and `e2fsck` recover
-the committed fixture. The tested ext4 format includes `metadata_csum`,
+the committed fixture, including an existing data page overwritten through
+a shared mapping and synced before the power cut. The tested ext4 format includes `metadata_csum`,
 `flex_bg` and `64bit` group descriptors with 32-bit block numbers.
 
 ## Limits
 
-The current UART and block paths are polled. This matrix does not validate
-UART or block interrupts, per-CPU timer delivery, interrupt routing, MSI/MSI-X,
+The VirtIO boot matrix uses polled UART and block paths. It does not validate
+UART or VirtIO interrupts, per-CPU timer delivery, interrupt routing, MSI/MSI-X,
 or general PCI enumeration by `pci-arbiter`. It does not exercise networking
-(`rumpnet`, `pfinet`, or `lwip`), other storage controllers (`rumpdisk`, AHCI,
-NVMe or SCSI), USB, input, graphics, audio, or physical devices.
+(`rumpnet`, `pfinet`, or `lwip`), USB, input, graphics, audio, or physical
+devices. The separate i386 and x86-64 Hurd storage profiles cover QEMU PIIX
+IDE via `rumpdisk`, not AHCI, NVMe, SCSI, or boot on physical hardware.
 
 The `ext4-default` profile intentionally mounts read-only; use
 `ext4-default-rw*` and the recovery profiles to test writes and replay.
-The translator supports 1, 2 and 4 KiB filesystem blocks and does not support
-external journals, block numbers above 32 bits, or optional formats such as
-`inline_data`, `bigalloc`, `encrypt`, and `verity`. Writable journaled mounts
-need a store that can flush the journal. Extent filesystems without a journal
-are read-only. Stores exposing logical sectors larger than 1 KiB are not
+The translator supports 1, 2 and 4 KiB filesystem blocks and single-user
+external JBD2 journals in the supported format. It does not support block
+numbers above 32 bits, `encrypt`, or `verity`. Clean, checksummed volumes
+with `inline_data` or `bigalloc` are hard read-only. The translator can replay
+supported transactions before mounting these volumes read-only, but refuses
+recovery that requires orphan inode cleanup. Extent filesystems without a
+journal are read-only. Stores exposing logical sectors larger than 1 KiB are not
 supported. The journal protects metadata in writeback mode: ordinary file
-data is not journaled, and asynchronous data writes are not ordered against
-metadata commits. This is not full Linux ext4 feature or durability parity.
+data is not journaled, and asynchronous page writeback is not ordered against
+metadata commits. Newly mapped data blocks are initialized before their
+metadata can commit; with an external journal the translator flushes the
+filesystem store before writing the commit record to the journal store.
+Synchronous file sync and `O_SYNC` writes wait for file page writeback,
+report failed page writes, and flush a capable backing store before
+waiting for the metadata journal. A file with a failed page write keeps
+reporting that error while its in-memory inode remains cached. Stopping QEMU
+after a commit tests the recorded recovery scenario, not durability on
+physical power loss or equivalence to Linux's other ext4 data modes.
