@@ -337,10 +337,15 @@ ext4_check_inode (struct node *node, const struct ext2_inode *inode,
   uint32_t flags = le32toh (inode->i_flags);
   const uint32_t supported = EXT2_SYNC_FL | EXT2_IMMUTABLE_FL | EXT2_APPEND_FL
     | EXT2_NODUMP_FL | EXT2_NOATIME_FL | EXT2_BTREE_FL | EXT2_JOURNAL_DATA_FL
-    | EXT2_DIRSYNC_FL | EXT2_TOPDIR_FL | EXT4_HUGE_FILE_FL | EXT4_EXTENTS_FL;
+    | EXT2_DIRSYNC_FL | EXT2_TOPDIR_FL | EXT4_HUGE_FILE_FL | EXT4_EXTENTS_FL
+    | EXT4_INLINE_DATA_FL;
   if ((flags & ~supported)
       || ((flags & EXT4_HUGE_FILE_FL)
 	  && !EXT2_HAS_RO_COMPAT_FEATURE (sblock, EXT4_FEATURE_RO_COMPAT_HUGE_FILE))
+      || ((flags & EXT4_INLINE_DATA_FL)
+	  && (!EXT2_HAS_INCOMPAT_FEATURE (sblock, EXT4_FEATURE_INCOMPAT_INLINE_DATA)
+	      || !diskfs_hard_readonly
+	      || (flags & (EXT4_EXTENTS_FL | EXT2_BTREE_FL | EXT4_HUGE_FILE_FL))))
       || ((flags & EXT2_BTREE_FL) && !S_ISDIR (le16toh (inode->i_mode))))
     {
       ext2_warning ("unsupported ext4 flags %#x at inode %" PRIu64,
@@ -381,6 +386,60 @@ directory_records_valid (const unsigned char *block, size_t size)
       offset += length;
     }
   return 1;
+}
+
+error_t
+ext4_inline_directory (struct node *node, const unsigned char *head,
+		       size_t head_size, const unsigned char *tail,
+		       size_t tail_size, unsigned char *block)
+{
+  if (head_size < 4)
+    return EIO;
+  uint32_t parent = ext4_get_le32 (head);
+  if (!parent || parent > le32toh (sblock->s_inodes_count)
+      || !directory_records_valid (head + 4, head_size - 4)
+      || !directory_records_valid (tail, tail_size))
+    return EIO;
+
+  struct ext2_dir_entry_2 *dot = (void *) block;
+  dot->inode = htole32 (node->cache_id);
+  dot->rec_len = htole16 (EXT2_DIR_REC_LEN (1));
+  dot->name_len = 1;
+  dot->file_type = EXT2_FT_DIR;
+  dot->name[0] = '.';
+  struct ext2_dir_entry_2 *dotdot = (void *) (block + EXT2_DIR_REC_LEN (1));
+  dotdot->inode = htole32 (parent);
+  dotdot->rec_len = htole16 (EXT2_DIR_REC_LEN (2));
+  dotdot->name_len = 2;
+  dotdot->file_type = EXT2_FT_DIR;
+  memcpy (dotdot->name, "..", 2);
+
+  const unsigned char *parts[] = { head + 4, tail };
+  const size_t sizes[] = { head_size - 4, tail_size };
+  size_t limit = block_size - EXT4_DIR_TAIL_SIZE;
+  size_t used = EXT2_DIR_REC_LEN (1) + EXT2_DIR_REC_LEN (2);
+  struct ext2_dir_entry_2 *last = dotdot;
+  for (size_t part = 0; part < 2; part++)
+    for (size_t offset = 0; offset < sizes[part];)
+      {
+	const unsigned char *record = parts[part] + offset;
+	if (ext4_get_le32 (record))
+	  {
+	    size_t length = EXT2_DIR_REC_LEN (record[6]);
+	    if (length > limit - used
+		|| (record[8] == '.' && (record[6] == 1
+		    || (record[6] == 2 && record[9] == '.'))))
+	      return EIO;
+	    last = (void *) (block + used);
+	    memcpy (last, record, 8 + record[6]);
+	    last->rec_len = htole16 (length);
+	    used += length;
+	  }
+	offset += ext4_get_le16 (record + 4);
+      }
+  last->rec_len = htole16 (le16toh (last->rec_len) + limit - used);
+  ext4_update_directory_block (node, block);
+  return 0;
 }
 
 static int

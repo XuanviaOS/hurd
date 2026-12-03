@@ -35,19 +35,24 @@ struct replay_record
 struct replay_state
 {
   struct store *store;
+  struct store *log_store;
   struct ext2_super_block super;
   unsigned int block_size;
   unsigned int inode_size;
   uint32_t blocks;
   uint32_t first;
+  uint32_t super_block;
   uint32_t groups;
   uint32_t blocks_per_group;
+  uint32_t clusters_per_group;
+  unsigned int cluster_shift;
   uint32_t inode_table_blocks;
   uint32_t descriptor_blocks;
   unsigned int descriptor_size;
   unsigned int descriptors_per_block;
   unsigned int flex_shift;
   bool metadata_csum;
+  bool readonly_features;
   uint32_t filesystem_seed;
   uint32_t inode_seed;
   struct ext4_group_desc *descriptors;
@@ -113,6 +118,22 @@ read_block (struct replay_state *state, uint32_t block, void *data)
 		     data, state->block_size);
 }
 
+static uint64_t
+log_offset (const struct replay_state *state, uint32_t block)
+{
+  uint32_t physical = state->map ? state->map[block] : block;
+  if (!state->map && !block)
+    physical = SBLOCK_OFFS / state->block_size + 1;
+  return (uint64_t) physical * state->block_size;
+}
+
+static error_t
+read_log_block (struct replay_state *state, uint32_t block, void *data)
+{
+  return read_exact (state->log_store, log_offset (state, block), data,
+		     state->block_size);
+}
+
 static error_t
 read_filesystem (struct replay_state *state)
 {
@@ -129,6 +150,8 @@ read_filesystem (struct replay_state *state)
   uint32_t supported_ro_compat = EXT2_FEATURE_RO_COMPAT_SUPP;
   const uint32_t inode_group = le32toh (super->s_inodes_per_group);
   const uint32_t block_log = le32toh (super->s_log_block_size);
+  const uint32_t cluster_log = le32toh (super->s_log_frag_size);
+  const bool bigalloc = ro_compat & EXT4_FEATURE_RO_COMPAT_BIGALLOC;
 
   state->descriptor_size = sizeof (struct ext2_group_desc);
   state->metadata_csum = ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM;
@@ -144,10 +167,12 @@ read_filesystem (struct replay_state *state)
 	: ext4_crc32c (UINT32_MAX, super->s_uuid, sizeof super->s_uuid);
       supported_compat |= EXT4_FEATURE_COMPAT_ORPHAN_FILE;
       supported_incompat |= EXT4_FEATURE_INCOMPAT_64BIT
-	| EXT4_FEATURE_INCOMPAT_FLEX_BG | EXT4_FEATURE_INCOMPAT_CSUM_SEED;
+	| EXT4_FEATURE_INCOMPAT_FLEX_BG | EXT4_FEATURE_INCOMPAT_CSUM_SEED
+	| EXT4_FEATURE_INCOMPAT_INLINE_DATA;
       supported_ro_compat |= EXT4_FEATURE_RO_COMPAT_HUGE_FILE
 	| EXT4_FEATURE_RO_COMPAT_DIR_NLINK | EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE
-	| EXT4_FEATURE_RO_COMPAT_METADATA_CSUM | EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT;
+	| EXT4_FEATURE_RO_COMPAT_METADATA_CSUM | EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT
+	| EXT4_FEATURE_RO_COMPAT_BIGALLOC;
       if ((ro_compat & EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT)
 	  && !(compat & EXT4_FEATURE_COMPAT_ORPHAN_FILE))
 	return EINVAL;
@@ -172,25 +197,34 @@ read_filesystem (struct replay_state *state)
       || !(compat & EXT3_FEATURE_COMPAT_HAS_JOURNAL)
       || (compat & ~supported_compat) || (incompat & ~supported_incompat)
       || (ro_compat & ~supported_ro_compat)
-      || super->s_journal_inum != htole32 (EXT2_JOURNAL_INO)
-      || super->s_journal_dev || super->s_block_group_nr
+      || (external_journal_store ? super->s_journal_inum != 0
+	  : (super->s_journal_inum != htole32 (EXT2_JOURNAL_INO) || super->s_journal_dev))
+      || super->s_block_group_nr
       || super->s_blocks_count_hi
       || (le16toh (super->s_state) & ~EXT2_VALID_FS)
-      || block_log > 2 || le32toh (super->s_log_frag_size) != block_log)
+      || block_log > 2
+      || (bigalloc ? cluster_log < block_log || cluster_log > 19
+	           : cluster_log != block_log))
     return EOPNOTSUPP;
 
   state->block_size = 1024U << block_log;
   state->inode_size = le16toh (super->s_inode_size);
   state->first = le32toh (super->s_first_data_block);
+  state->super_block = SBLOCK_OFFS / state->block_size;
   state->blocks = le32toh (super->s_blocks_count);
   state->blocks_per_group = le32toh (super->s_blocks_per_group);
-  if (state->first != (block_log == 0)
-      || state->blocks <= state->first + 1
+  state->clusters_per_group = le32toh (super->s_frags_per_group);
+  state->cluster_shift = cluster_log - block_log;
+  state->readonly_features = bigalloc || (incompat & EXT4_FEATURE_INCOMPAT_INLINE_DATA);
+  if (state->first != (!bigalloc && block_log == 0)
+      || state->blocks <= state->super_block + 1
       || (uint64_t) state->blocks * state->block_size > (uint64_t) state->store->size
-      || !state->blocks_per_group
-      || state->blocks_per_group > 8 * state->block_size
-      || state->blocks_per_group != le32toh (super->s_frags_per_group)
+      || !state->clusters_per_group
+      || state->clusters_per_group > 8 * state->block_size
+      || state->blocks_per_group != ((uint64_t) state->clusters_per_group
+				     << state->cluster_shift)
       || inode_group < EXT2_JOURNAL_INO || inode_group > 8 * state->block_size
+      || (state->metadata_csum && (state->clusters_per_group % 8 || inode_group % 8))
       || state->inode_size < EXT2_GOOD_OLD_INODE_SIZE
       || state->inode_size > state->block_size
       || (state->inode_size & (state->inode_size - 1))
@@ -206,7 +240,8 @@ read_filesystem (struct replay_state *state)
   state->inode_table_blocks = inode_group / (state->block_size / state->inode_size);
   state->descriptors_per_block = state->block_size / state->descriptor_size;
   state->descriptor_blocks = (state->groups - 1) / state->descriptors_per_block + 1;
-  if (state->descriptor_blocks >= state->blocks_per_group)
+  if (state->descriptor_blocks >= state->blocks_per_group - (state->super_block - state->first)
+      || state->descriptor_blocks >= state->blocks - state->super_block)
     return EINVAL;
   return 0;
 }
@@ -216,7 +251,8 @@ group_reserved_blocks (const struct replay_state *state, uint32_t group)
 {
   if (!ext4_group_has_super (&state->super, group))
     return 0;
-  return 1 + state->descriptor_blocks + le16toh (state->super.s_padding1);
+  return 1 + state->descriptor_blocks + le16toh (state->super.s_padding1)
+    + (group == 0 ? state->super_block - state->first : 0);
 }
 
 static error_t
@@ -280,7 +316,7 @@ read_descriptors (struct replay_state *state)
     {
       error_t err = 0;
       if (group % state->descriptors_per_block == 0)
-	err = read_block (state, state->first + 1 + group / state->descriptors_per_block,
+	err = read_block (state, state->super_block + 1 + group / state->descriptors_per_block,
 			  data);
       if (!err)
 	err = decode_group (state, group, data, &state->descriptors[group]);
@@ -344,16 +380,17 @@ compare_blocks (const void *left, const void *right)
 static error_t
 protect_journal_block (struct replay_state *state, uint32_t block)
 {
-  if (block <= state->first || block >= state->blocks
+  if (block <= state->super_block || block >= state->blocks
       || state->protected_count >= 2 * state->journal_blocks)
     return EINVAL;
 
   const uint32_t group = (block - state->first) / state->blocks_per_group;
   const uint32_t index = (block - state->first) % state->blocks_per_group;
+  const uint32_t bit = index >> state->cluster_shift;
   error_t err;
   if (group != state->cached_group && (err = read_group_bitmap (state, group)))
     return err;
-  if (!(state->bitmap[index / 8] & (1U << (index % 8)))
+  if (!(state->bitmap[bit / 8] & (1U << (bit % 8)))
       || is_group_metadata (state, block)
       || index < group_reserved_blocks (state, group))
     return EINVAL;
@@ -495,9 +532,8 @@ verify_log_checksum (const struct replay_state *state, const void *data,
 }
 
 static error_t
-read_journal (struct replay_state *state)
+read_internal_journal (struct replay_state *state)
 {
-  static const unsigned char zero_uuid[16];
   const struct ext2_group_desc *first_group = &state->descriptors[0].low;
   unsigned char inode_bitmap[REPLAY_MAX_BLOCK_SIZE];
   error_t err = read_block (state, le32toh (first_group->bg_inode_bitmap), inode_bitmap);
@@ -573,10 +609,31 @@ read_journal (struct replay_state *state)
     if (state->protected[index] == state->protected[index - 1])
       return EINVAL;
 
-  err = read_block (state, state->map[0], state->journal.bytes);
+  return read_log_block (state, 0, state->journal.bytes);
+}
+
+static error_t
+read_journal (struct replay_state *state)
+{
+  static const unsigned char zero_uuid[16];
+  const journal_superblock_t *journal = &state->journal.header;
+  error_t err;
+  state->cached_group = UINT32_MAX;
+  if (external_journal_store)
+    {
+      err = journal_read_external_super (&state->super, state->block_size,
+				         state->journal.bytes);
+      if (!err)
+	{
+	  state->journal_blocks = be32toh (journal->s_maxlen);
+	  if (state->journal_blocks > REPLAY_MAX_JOURNAL_BLOCKS)
+	    err = EOPNOTSUPP;
+	}
+    }
+  else
+    err = read_internal_journal (state);
   if (err)
     return err;
-  const journal_superblock_t *journal = &state->journal.header;
   const uint32_t supported = JBD2_FEATURE_INCOMPAT_REVOKE
     | JBD2_FEATURE_INCOMPAT_64BIT | JBD2_FEATURE_INCOMPAT_CSUM_V3;
   const uint32_t incompat = be32toh (journal->s_feature_incompat);
@@ -587,9 +644,10 @@ read_journal (struct replay_state *state)
       || be32toh (journal->s_nr_users) != 1 || journal->s_dynsuper
       || journal->s_errno || journal->s_feature_compat || journal->s_feature_ro_compat
       || journal->s_num_fc_blks || (incompat & ~supported)
-      || memcmp (journal->s_uuid, state->super.s_uuid, sizeof journal->s_uuid)
-      || (memcmp (state->super.s_journal_uuid, zero_uuid, sizeof zero_uuid)
-	  && memcmp (state->super.s_journal_uuid, journal->s_uuid, sizeof zero_uuid)))
+      || (!external_journal_store
+	  && (memcmp (journal->s_uuid, state->super.s_uuid, sizeof journal->s_uuid)
+	      || (memcmp (state->super.s_journal_uuid, zero_uuid, sizeof zero_uuid)
+		  && memcmp (state->super.s_journal_uuid, journal->s_uuid, sizeof zero_uuid)))))
     return EOPNOTSUPP;
 
   state->checksummed = (incompat & JBD2_FEATURE_INCOMPAT_CSUM_V3) != 0;
@@ -628,11 +686,12 @@ static error_t
 record_target (struct replay_state *state, uint64_t target, uint32_t data_block,
 	       uint32_t checksum, int escaped)
 {
-  if (target < state->first || target >= state->blocks)
+  if (target < state->super_block || target >= state->blocks)
     return EINVAL;
   const uint32_t block = target;
-  if (bsearch (&block, state->protected, state->protected_count,
-	       sizeof *state->protected, compare_blocks))
+  if (state->protected_count
+      && bsearch (&block, state->protected, state->protected_count,
+		  sizeof *state->protected, compare_blocks))
     return EINVAL;
   if (state->count == state->capacity)
     {
@@ -740,7 +799,7 @@ verify_payloads (struct replay_state *state, size_t first)
       const struct replay_record *record = &state->records[index];
       if (!record->data_block)
 	continue;
-      error_t err = read_block (state, state->map[record->data_block], data);
+      error_t err = read_log_block (state, record->data_block, data);
       if (err)
 	return err;
       if (record->checksum != ext4_crc32c (seed, data, state->block_size))
@@ -756,7 +815,7 @@ scan_journal (struct replay_state *state)
   size_t committed = 0;
   while (state->remaining)
     {
-      error_t err = read_block (state, state->map[next_log_block (state)], data);
+      error_t err = read_log_block (state, next_log_block (state), data);
       if (err)
 	return err;
       journal_header_t header;
@@ -813,11 +872,11 @@ compare_records (const void *left, const void *right)
 static error_t
 check_payload (struct replay_state *state, uint32_t target, unsigned char *data)
 {
-  if (target == state->journal_inode_block
+  if (state->map && target == state->journal_inode_block
       && memcmp (data + state->journal_inode_offset,
 		 state->inode_block + state->journal_inode_offset, state->inode_size))
     return EOPNOTSUPP;
-  if (target == state->first)
+  if (target == state->super_block)
     {
       struct ext2_super_block updated;
       size_t offset = SBLOCK_OFFS % state->block_size;
@@ -888,7 +947,7 @@ check_journal_location (struct replay_state *state)
   for (uint32_t group = 0; group < state->groups; group++)
     {
       const unsigned char *desc_data = staged_block (
-	state, state->first + 1 + group / state->descriptors_per_block);
+	state, state->super_block + 1 + group / state->descriptors_per_block);
       struct ext4_group_desc *desc = &state->descriptors[group];
       if (desc_data)
 	{
@@ -930,7 +989,7 @@ check_journal_location (struct replay_state *state)
 	{
 	  uint32_t expected = ext4_bitmap_checksum (&desc->low, state->descriptor_size, 0);
 	  error_t err = check_staged_bitmap (state, block_data, block_bitmap,
-					    state->blocks_per_group / 8, expected);
+					    state->clusters_per_group / 8, expected);
 	  if (err)
 	    return err;
 	}
@@ -949,7 +1008,7 @@ check_journal_location (struct replay_state *state)
 	  const uint32_t relative = state->protected[index] - state->first;
 	  if (relative / state->blocks_per_group != group)
 	    break;
-	  const uint32_t bit = relative % state->blocks_per_group;
+	  const uint32_t bit = (relative % state->blocks_per_group) >> state->cluster_shift;
 	  if (data && !(data[bit / 8] & (1U << (bit % 8))))
 	    return EOPNOTSUPP;
 	  index++;
@@ -1051,7 +1110,7 @@ compare_orphan_entries (const void *left, const void *right)
 static error_t
 check_legacy_orphans (struct replay_state *state, struct ext2_orphan_replay *orphans)
 {
-  const unsigned char *data = staged_block (state, state->first);
+  const unsigned char *data = staged_block (state, state->super_block);
   struct ext2_super_block super = state->super;
   if (data)
     memcpy (&super, data + SBLOCK_OFFS % state->block_size, sizeof super);
@@ -1109,14 +1168,16 @@ visit_orphan_extent (struct replay_state *state, struct replay_extent_tree *tree
 		     uint32_t block, bool data)
 {
   struct orphan_file_map *map = tree->context;
-  if (block <= state->first || block >= state->blocks || map->count == map->capacity
+  if (block <= state->super_block || block >= state->blocks || map->count == map->capacity
       || is_group_metadata (state, block)
-      || bsearch (&block, state->protected, state->protected_count,
-		  sizeof *state->protected, compare_blocks))
+      || (state->protected_count
+	  && bsearch (&block, state->protected, state->protected_count,
+		      sizeof *state->protected, compare_blocks)))
     return EINVAL;
 
   const uint32_t group = (block - state->first) / state->blocks_per_group;
-  const uint32_t bit = (block - state->first) % state->blocks_per_group;
+  const uint32_t bit = ((block - state->first) % state->blocks_per_group)
+    >> state->cluster_shift;
   const struct ext2_group_desc *desc = &state->descriptors[group].low;
   if ((le16toh (desc->bg_flags) & EXT4_BG_BLOCK_UNINIT)
       || bit < group_reserved_blocks (state, group))
@@ -1127,7 +1188,7 @@ visit_orphan_extent (struct replay_state *state, struct replay_extent_tree *tree
       error_t err = read_staged_block (state, le32toh (desc->bg_block_bitmap),
 				       map->bitmap);
       if (!err)
-	err = check_staged_bitmap (state, map->bitmap, 0, state->blocks_per_group / 8,
+	err = check_staged_bitmap (state, map->bitmap, 0, state->clusters_per_group / 8,
 				   ext4_bitmap_checksum (desc, state->descriptor_size, 0));
       if (err)
 	return err;
@@ -1296,7 +1357,7 @@ stage_payloads (struct replay_state *state)
     {
       const struct replay_record *record = &state->records[index];
       unsigned char *data = state->payloads + index * state->block_size;
-      error_t err = read_block (state, state->map[record->data_block], data);
+      error_t err = read_log_block (state, record->data_block, data);
       if (err)
 	return err;
       uint32_t magic;
@@ -1319,15 +1380,16 @@ static error_t
 recover_free_counts (const struct replay_state *state, uint32_t *free_blocks,
 		     uint32_t *free_inodes)
 {
-  uint64_t blocks = 0, inodes = 0;
+  uint64_t clusters = 0, inodes = 0;
   for (uint32_t group = 0; group < state->groups; group++)
     {
       const struct ext4_group_desc *desc = &state->descriptors[group];
-      blocks += le16toh (desc->low.bg_free_blocks_count)
+      clusters += le16toh (desc->low.bg_free_blocks_count)
 	| ((uint32_t) le16toh (desc->bg_free_blocks_count_hi) << 16);
       inodes += le16toh (desc->low.bg_free_inodes_count)
 	| ((uint32_t) le16toh (desc->bg_free_inodes_count_hi) << 16);
     }
+  uint64_t blocks = clusters << state->cluster_shift;
   if (blocks > state->blocks || inodes > le32toh (state->super.s_inodes_count))
     return EINVAL;
   *free_blocks = blocks;
@@ -1342,6 +1404,12 @@ apply_replay (struct replay_state *state, int keep_orphan_file)
   error_t err = store_sync (store);
   if (err)
     return err;
+  if (state->log_store != store)
+    {
+      err = store_sync (state->log_store);
+      if (err)
+	return err;
+    }
 
   uint32_t free_blocks = 0, free_inodes = 0;
   if (state->metadata_csum)
@@ -1367,11 +1435,11 @@ apply_replay (struct replay_state *state, int keep_orphan_file)
       state->journal.header.s_sequence = htobe32 (state->sequence + 1);
       if (state->checksummed)
 	state->journal.header.s_checksum = jbd2_superblock_checksum (&state->journal.header);
-      err = write_exact (store, (uint64_t) state->map[0] * state->block_size,
-			 state->journal.bytes, store->block_size);
+      err = write_exact (state->log_store, log_offset (state, 0),
+			 state->journal.bytes, state->block_size);
       if (err)
 	return err;
-      err = store_sync (store);
+      err = store_sync (state->log_store);
       if (err)
 	return err;
     }
@@ -1409,6 +1477,7 @@ ext2fs_replay_journal (struct store *store, struct ext2_orphan_replay *orphans)
   if (!state)
     return ENOMEM;
   state->store = store;
+  state->log_store = external_journal_store ? external_journal_store : store;
   error_t err = read_filesystem (state);
   if (!err)
     err = read_descriptors (state);
@@ -1424,7 +1493,8 @@ ext2fs_replay_journal (struct store *store, struct ext2_orphan_replay *orphans)
       if (state->cursor && !dirty)
 	err = EINVAL;
       else if (needs_recovery
-	       && (diskfs_readonly || (store->flags & (STORE_READONLY | STORE_HARD_READONLY))))
+	       && (diskfs_readonly || ((store->flags | state->log_store->flags)
+				       & (STORE_READONLY | STORE_HARD_READONLY))))
 	err = EROFS;
 
       if (!err && needs_recovery)
@@ -1437,6 +1507,11 @@ ext2fs_replay_journal (struct store *store, struct ext2_orphan_replay *orphans)
 	    err = check_orphan_file (state, orphans);
 	  if (!err)
 	    err = check_legacy_orphans (state, orphans);
+	  if (!err && state->readonly_features && (orphans->legacy || orphans->count))
+	    {
+	      ext2_warning ("ext4 feature volume requires unsupported orphan cleanup");
+	      err = EOPNOTSUPP;
+	    }
 	  if (!err && (dirty || orphan_file))
 	    err = apply_replay (state, orphans->count != 0);
 	  if (!err && dirty)

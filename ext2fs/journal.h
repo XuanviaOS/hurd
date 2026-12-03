@@ -32,6 +32,13 @@
 #include <libdiskfs/diskfs.h>
 
 #include "ext2fs.h"
+#include "jbd2_format.h"
+
+extern struct store *external_journal_store;
+
+error_t journal_read_external_super (const struct ext2_super_block *super,
+				     unsigned int fs_block_size,
+				     void *data);
 
 struct ext2_orphan_file_entry
 {

@@ -44,6 +44,29 @@ linear_dir_block_size (void)
   return DIRBLKSIZ - (ext4_metadata_csum ? EXT4_DIR_TAIL_SIZE : 0);
 }
 
+static off_t
+directory_size (struct node *dir)
+{
+  return diskfs_node_disknode (dir)->inline_data ? DIRBLKSIZ : dir->dn_stat.st_size;
+}
+
+static error_t
+read_directory_block (struct node *dir, block_t block, char *buffer)
+{
+  const unsigned char *inline_data = diskfs_node_disknode (dir)->inline_data;
+  if (inline_data)
+    {
+      if (block)
+	return EIO;
+      memcpy (buffer, inline_data, DIRBLKSIZ);
+      return 0;
+    }
+  mach_msg_type_number_t amount;
+  error_t err = diskfs_node_rdwr (dir, buffer, (off_t) block * DIRBLKSIZ,
+				 DIRBLKSIZ, 0, NULL, &amount);
+  return err ?: (amount == DIRBLKSIZ ? 0 : EIO);
+}
+
 enum slot_status
 {
   /* This means we haven't yet found room for a new entry.  */
@@ -163,6 +186,7 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
   enum lookup_type type;
   int readonly_create = 0;
   int verify_read = ext4_metadata_csum && diskfs_readonly;
+  off_t dir_size;
   char verified_block[ext4_metadata_csum ? block_size : 1]
     __attribute__ ((aligned (4)));
 
@@ -195,6 +219,7 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
     }
 
  try_again:
+  dir_size = directory_size (dp);
   if (ds)
     {
       ds->type = LOOKUP;
@@ -233,13 +258,13 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
 
   /* Start the lookup at diskfs_node_disknode (DP)->dir_idx.  */
   idx = diskfs_node_disknode (dp)->dir_idx;
-  if (idx * DIRBLKSIZ >= dp->dn_stat.st_size)
+  if (idx * DIRBLKSIZ >= dir_size)
     idx = 0;			/* just in case */
   blockaddr = buf + idx * DIRBLKSIZ;
   looped = (idx == 0);
   lastidx = idx;
   if (lastidx == 0)
-    lastidx = dp->dn_stat.st_size / DIRBLKSIZ;
+    lastidx = dir_size / DIRBLKSIZ;
 
   while (!looped || idx < lastidx)
     {
@@ -247,14 +272,9 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
 
       if (verify_read)
 	{
-	  mach_msg_type_number_t amount;
-	  err = diskfs_node_rdwr (dp, verified_block, (off_t) idx * DIRBLKSIZ,
-				 DIRBLKSIZ, 0, NULL, &amount);
-	  if (err || amount != DIRBLKSIZ)
-	    {
-	      err = EIO;
-	      goto out;
-	    }
+	  err = read_directory_block (dp, idx, verified_block);
+	  if (err)
+	    goto out;
 	  scan = (vm_address_t) verified_block;
 	}
       err = dirscanblock (scan, dp, idx, name, namelen, type, ds, &inum);
@@ -271,7 +291,7 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
 
       blockaddr += DIRBLKSIZ;
       idx++;
-      if (blockaddr - buf >= dp->dn_stat.st_size && !looped)
+      if (blockaddr - buf >= dir_size && !looped)
 	{
 	  /* We've gotten to the end; start back at the beginning */
 	  looped = 1;
@@ -539,15 +559,16 @@ dirscanblock (vm_address_t blockaddr, struct node *dp, int idx,
 	 down how many entries there were. */
       if (!diskfs_node_disknode (dp)->dirents)
 	{
+	  size_t blocks = directory_size (dp) / DIRBLKSIZ;
 	  diskfs_node_disknode (dp)->dirents =
-	    malloc ((dp->dn_stat.st_size / DIRBLKSIZ) * sizeof (int));
+	    malloc (blocks * sizeof (int));
 	  if (!diskfs_node_disknode (dp)->dirents)
 	    {
 	      ext2_warning ("Failed to allocate memory for dirents");
 	      return ENOENT;
 	    }
 
-	  for (i = 0; i < dp->dn_stat.st_size/DIRBLKSIZ; i++)
+	  for (i = 0; i < blocks; i++)
 	    diskfs_node_disknode (dp)->dirents[i] = -1;
 	}
       /* Make sure the count is correct if there is one now. */
@@ -1126,19 +1147,17 @@ diskfs_drop_dirstat (struct node *dp, struct dirstat *ds)
 static error_t
 count_dirents (struct node *dp, block_t nb, char *buf)
 {
-  mach_msg_type_number_t amt;
   char *offinblk;
   struct ext2_dir_entry_2 *entry;
   int count = 0;
   error_t err;
 
   assert_backtrace (diskfs_node_disknode (dp)->dirents);
-  assert_backtrace ((nb + 1) * DIRBLKSIZ <= dp->dn_stat.st_size);
+  assert_backtrace ((nb + 1) * DIRBLKSIZ <= directory_size (dp));
 
-  err = diskfs_node_rdwr (dp, buf, nb * DIRBLKSIZ, DIRBLKSIZ, 0, 0, &amt);
+  err = read_directory_block (dp, nb, buf);
   if (err)
     return err;
-  assert_backtrace (amt == DIRBLKSIZ);
 
   for (offinblk = buf;
        offinblk < buf + DIRBLKSIZ;
@@ -1184,10 +1203,10 @@ diskfs_get_directs (struct node *dp,
   char *datap;
   struct ext2_dir_entry_2 *entryp;
   int allocsize;
-  mach_msg_type_number_t checklen;
   struct dirent *userp;
+  off_t dir_size = directory_size (dp);
 
-  nblks = dp->dn_stat.st_size/DIRBLKSIZ;
+  nblks = dir_size / DIRBLKSIZ;
 
   if (!diskfs_node_disknode (dp)->dirents)
     {
@@ -1237,7 +1256,7 @@ diskfs_get_directs (struct node *dp,
     }
 
   /* Allocate enough space to hold the maximum we might return */
-  if (!bufsiz || bufsiz > dp->dn_stat.st_size)
+  if (!bufsiz || bufsiz > dir_size)
     /* Allocate enough to return the entire directory.  Since ext2's
        directory format is different than the format used to return the
        entries, we allocate enough to hold the on disk directory plus
@@ -1248,14 +1267,14 @@ diskfs_get_directs (struct node *dp,
       /* The minimum size of a returned dirent entry.  The +1 is for '\0'.  */
       size_t min_dirent_size = offsetof (struct dirent, d_name) + 1;
       /* The maximum possible number of ext2fs dir entries in this dir.  */
-      size_t max_entries = dp->dn_stat.st_size / min_entry_size;
+      size_t max_entries = dir_size / min_entry_size;
       /* The maximum difference in size per directory entry.  */
       size_t entry_extra =
 	DIRENT_ALIGN
 	  + (min_dirent_size > min_entry_size
 	     ? min_dirent_size - min_entry_size : 0);
 
-      allocsize = round_page (dp->dn_stat.st_size + max_entries * entry_extra);
+      allocsize = round_page (dir_size + max_entries * entry_extra);
     }
   else
     allocsize = round_page (bufsiz);
@@ -1275,11 +1294,9 @@ diskfs_get_directs (struct node *dp,
 	 setting bufp appropriately.  */
       if (!bufvalid)
 	{
-	  err = diskfs_node_rdwr (dp, buf, blkno * DIRBLKSIZ, DIRBLKSIZ,
-				  0, 0, &checklen);
+	  err = read_directory_block (dp, blkno, buf);
 	  if (err)
 	    return err;
-	  assert_backtrace (checklen == DIRBLKSIZ);
 	  bufvalid = 1;
 	}
       for (i = 0, bufp = buf;
@@ -1300,11 +1317,9 @@ diskfs_get_directs (struct node *dp,
     {
       if (!bufvalid)
 	{
-	  err = diskfs_node_rdwr (dp, buf, blkno * DIRBLKSIZ, DIRBLKSIZ,
-				  0, 0, &checklen);
+	  err = read_directory_block (dp, blkno, buf);
 	  if (err)
 	    return err;
-	  assert_backtrace (checklen == DIRBLKSIZ);
 	  bufvalid = 1;
 	  bufp = buf;
 	}

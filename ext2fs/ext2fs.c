@@ -54,6 +54,7 @@ int diskfs_synchronous;
 struct node *diskfs_root_node;
 
 struct store *store;
+struct store *external_journal_store;
 struct store_parsed *store_parsed;
 
 char *diskfs_disk_name;
@@ -101,8 +102,9 @@ int ext2_debug_flag;
 int use_xattr_translator_records = 1;
 #define NO_XATTR_TRANSLATOR_RECORDS	-1
 
-enum { REPLAY_JOURNAL = 256 };
+enum { REPLAY_JOURNAL = 256, JOURNAL_STORE };
 static int replay_journal;
+static const char *journal_store_name;
 static int readonly_after_replay;
 int ext2_replay_orphans;
 
@@ -209,6 +211,14 @@ diskfs_append_args (char **argz, size_t *argz_len)
   if (!err && ext2_debug_flag)
     err = argz_add (argz, argz_len, "--debug");
 #endif
+  if (!err && journal_store_name)
+    {
+      char *option;
+      if (asprintf (&option, "--journal-store=%s", journal_store_name) < 0)
+	return ENOMEM;
+      err = argz_add (argz, argz_len, option);
+      free (option);
+    }
   if (! err)
     err = store_parsed_append_args (store_parsed, argz, argz_len);
 
@@ -219,12 +229,19 @@ static const struct argp_option replay_options[] =
 {
   {"replay-journal", REPLAY_JOURNAL, "readonly", OPTION_ARG_OPTIONAL,
    "Replay a supported ext3/ext4 journal at startup with exclusive store access; optionally mount read-only afterward"},
+  {"journal-store", JOURNAL_STORE, "TYPE:NAME", 0,
+   "Open the external ext3/ext4 journal on a separate, exclusively accessed store"},
   {0}
 };
 
 static error_t
 parse_replay_opt (int key, char *arg, struct argp_state *state)
 {
+  if (key == JOURNAL_STORE)
+    {
+      journal_store_name = arg;
+      return 0;
+    }
   if (key != REPLAY_JOURNAL)
     return ARGP_ERR_UNKNOWN;
 
@@ -272,7 +289,8 @@ ext2_check_journal_log (void)
       || ext2_journal)
     return;
 
-  if (!diskfs_cached_lookup (le32toh (sblock->s_journal_inum), &jnode) && jnode)
+  if (external_journal_store
+      || (!diskfs_cached_lookup (le32toh (sblock->s_journal_inum), &jnode) && jnode))
     state = journal_check (jnode);
   if (jnode)
     diskfs_nput (jnode);
@@ -289,7 +307,12 @@ ext2_check_journal_log (void)
   int media_readonly = journal_blocks_writes ? journal_saved_hard_readonly
     : diskfs_hard_readonly;
   if (state == JOURNAL_USABLE && !media_readonly)
-    sync_error = store_sync (store);
+    {
+      sync_error = store_sync (store);
+      if (!sync_error && external_journal_store)
+	sync_error = external_journal_store->flags & (STORE_HARD_READONLY | STORE_READONLY)
+	  ? EROFS : store_sync (external_journal_store);
+    }
 
   if (state != JOURNAL_USABLE || sync_error)
     {
@@ -321,7 +344,8 @@ ext2_start_journal (void)
 {
   struct node *jnode = NULL;
 
-  if (diskfs_cached_lookup (le32toh (sblock->s_journal_inum), &jnode) || !jnode)
+  if (!external_journal_store
+      && (diskfs_cached_lookup (le32toh (sblock->s_journal_inum), &jnode) || !jnode))
     ext2_panic ("cannot find the journal inode");
 
   ext2_set_needs_recovery ();
@@ -329,7 +353,8 @@ ext2_start_journal (void)
   /* Pager threads read it without a lock (journal_store_read and
      journal_store_write): they must see the journal initialized.  */
   __atomic_store_n (&ext2_journal, journal_create (jnode), __ATOMIC_RELEASE);
-  diskfs_nput (jnode);
+  if (jnode)
+    diskfs_nput (jnode);
 
   fprintf (stderr, "ext2fs: journaling enabled on %s\n", diskfs_disk_name);
   JRNL_LOG_DEBUG ("Global Journal Initialized at %p", ext2_journal);
@@ -354,6 +379,14 @@ main (int argc, char **argv)
   if (store->log2_blocks_per_page < 0)
     ext2_panic ("device block size (%zu) greater than page size (%lu)",
 		store->block_size, (unsigned long)vm_page_size);
+
+  if (journal_store_name)
+    {
+      err = store_typed_open (journal_store_name, 0, NULL,
+			      &external_journal_store);
+      if (err)
+	ext2_panic ("cannot open external journal store: %s", strerror (err));
+    }
 
   if (replay_journal)
     {

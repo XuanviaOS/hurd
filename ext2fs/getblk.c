@@ -139,6 +139,15 @@ file_blocks_valid (uint64_t start, unsigned int length)
 }
 
 static error_t
+zero_data_block (block_t block)
+{
+  size_t written = 0;
+  error_t err = store_write (store, (store_offset_t) block << log2_dev_blocks_per_fs_block,
+			     (const void *) zeroblock, block_size, &written);
+  return err ? err : written == block_size ? 0 : EIO;
+}
+
+static error_t
 inode_getblk (struct node *node, int nr, int create, int zero,
 	      block_t new_block, block_t *result)
 {
@@ -189,6 +198,17 @@ inode_getblk (struct node *node, int nr, int create, int zero,
 
   if (!*result)
     return ENOSPC;
+
+  if (!zero && journal_thread_transaction ())
+    {
+      error_t err = zero_data_block (*result);
+      if (err)
+	{
+	  ext2_free_blocks (*result, 1);
+	  *result = 0;
+	  return err;
+	}
+    }
 
   diskfs_node_disknode (node)->info.i_data[nr] = htole32 (*result);
 
@@ -251,7 +271,17 @@ block_getblk (struct node *node, block_t block, int nr, int create, int zero,
       return ENOSPC;
     }
 
-  journal_get_write_access (txn, block);
+  error_t err = !zero && txn ? zero_data_block (*result) : 0;
+  if (!err)
+    err = journal_get_write_access (txn, block);
+  if (err)
+    {
+      disk_cache_block_deref (bh);
+      ext2_free_blocks (*result, 1);
+      *result = 0;
+      return err;
+    }
+
   bh[nr] = htole32 (*result);
 
   if ((diskfs_synchronous || diskfs_node_disknode (node)->info.i_osync)
@@ -261,7 +291,7 @@ block_getblk (struct node *node, block_t block, int nr, int create, int zero,
       sync_global_ptr (bh, 1);
       /* We just wrote a new indirect block pointer.
          If this doesn't hit the platter, the file is corrupt. */
-      error_t err = store_sync (store);
+      err = store_sync (store);
       if (err && err != EOPNOTSUPP)
 	ext2_warning ("indirect block flush failed: %s", strerror (err));
     }
@@ -786,11 +816,7 @@ extent_create (struct node *node, block_t logical, block_t *disk_block)
     if ((err = journal_get_write_access (txn, allocated[index].block)))
       goto out;
 
-  size_t written = 0;
-  err = store_write (store, (store_offset_t) physical << log2_dev_blocks_per_fs_block,
-		     (const void *) zeroblock, block_size, &written);
-  if (!err && written != block_size)
-    err = EIO;
+  err = zero_data_block (physical);
   if (err)
     goto out;
 

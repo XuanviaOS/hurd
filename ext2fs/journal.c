@@ -303,6 +303,7 @@ typedef struct journal_map
 /* The Grand Abstraction */
 typedef struct journal
 {
+  struct store *log_store;
   /* The Physics of it (The Map) */
   journal_map_t map;
 
@@ -738,12 +739,81 @@ journal_free_buffer (journal_t *journal, journal_buffer_t *jb)
 }
 
 static void
-flush_to_disk (const char *phase)
+flush_to_disk (struct store *target, const char *phase)
 {
-  error_t err = store_sync (store);
+  error_t err = store_sync (target);
   if (err)
     ext2_panic ("journal flush failed (%s): %s; check it offline with e2fsck",
 		phase, strerror (err));
+}
+
+error_t
+journal_read_external_super (const struct ext2_super_block *super,
+			     unsigned int fs_block_size, void *data)
+{
+  struct store *target = external_journal_store;
+  size_t amount = 0;
+  void *buffer = NULL;
+  const unsigned int super_block = SBLOCK_OFFS / fs_block_size;
+  const unsigned int super_offset = SBLOCK_OFFS % fs_block_size;
+
+  if (!target->block_size || target->block_size > fs_block_size
+      || fs_block_size < SBLOCK_SIZE || target->size < 0
+      || (uint64_t) target->size < (uint64_t) fs_block_size * (super_block + 2))
+    return EINVAL;
+
+  unsigned int shift = __builtin_ctz (fs_block_size) - target->log2_block_size;
+  error_t err = store_read (target, (store_offset_t) super_block << shift,
+			    fs_block_size, &buffer, &amount);
+  struct ext2_super_block device_super;
+  if (!err && amount == fs_block_size)
+    memcpy (&device_super, (char *) buffer + super_offset, sizeof device_super);
+  else if (!err)
+    err = EIO;
+  if (buffer && amount)
+    munmap (buffer, amount);
+  if (err)
+    return err;
+
+  const uint32_t blocks = le32toh (device_super.s_blocks_count);
+  if (device_super.s_magic != htole16 (EXT2_SUPER_MAGIC)
+      || device_super.s_feature_incompat != htole32 (EXT3_FEATURE_INCOMPAT_JOURNAL_DEV)
+      || le32toh (device_super.s_log_block_size) != __builtin_ctz (fs_block_size / 1024)
+      || device_super.s_blocks_count_hi || blocks < 1024
+      || blocks > target->size / fs_block_size
+      || !memcmp (device_super.s_uuid, super->s_uuid, sizeof device_super.s_uuid)
+      || memcmp (device_super.s_uuid, super->s_journal_uuid, sizeof device_super.s_uuid))
+    return EINVAL;
+  if ((device_super.s_feature_ro_compat & htole32 (EXT4_FEATURE_RO_COMPAT_METADATA_CSUM))
+      && (device_super.s_checksum_type != 1
+          || device_super.s_checksum != ext4_superblock_checksum (&device_super)))
+    return EBADMSG;
+
+  amount = 0;
+  buffer = NULL;
+  err = store_read (target, (store_offset_t) (super_block + 1) << shift,
+		    fs_block_size, &buffer, &amount);
+  if (!err && amount == fs_block_size)
+    memcpy (data, buffer, amount);
+  else if (!err)
+    err = EIO;
+  if (buffer && amount)
+    munmap (buffer, amount);
+  if (err)
+    return err;
+
+  const journal_superblock_t *jsb = data;
+  const uint32_t first = be32toh (jsb->s_first);
+  const uint32_t total = be32toh (jsb->s_maxlen);
+  if (jsb->s_header[0] != htobe32 (JBD2_MAGIC_NUMBER)
+      || jsb->s_header[1] != htobe32 (JBD2_SUPERBLOCK_V2)
+      || jsb->s_blocksize != htobe32 (fs_block_size)
+      || jsb->s_nr_users != htobe32 (1) || jsb->s_dynsuper || jsb->s_num_fc_blks
+      || total < 1024 || total > blocks || first <= super_block + 1 || first >= total - 1
+      || memcmp (jsb->s_uuid, device_super.s_uuid, sizeof jsb->s_uuid)
+      || memcmp (jsb->s_users, super->s_uuid, sizeof super->s_uuid))
+    return EINVAL;
+  return 0;
 }
 
 static void
@@ -775,6 +845,8 @@ static block_t
 get_journal_phys_block (journal_t *journal, uint32_t idx)
 {
   assert_backtrace (idx < journal->map.total_blocks);
+  if (!journal->map.inode)
+    return idx ? idx : SBLOCK_OFFS / block_size + 1;
   return journal->map.phys_blocks[idx];
 }
 
@@ -785,7 +857,7 @@ journal_map_offset (journal_t *journal, uint32_t logical_idx)
   block_t phys_block = get_journal_phys_block (journal, logical_idx);
   /* Cast to 64-bit BEFORE shifting. to be safe on 32-bit architectures */
   return (store_offset_t) phys_block << (log2_block_size -
-					 store->log2_block_size);
+					 journal->log_store->log2_block_size);
 }
 
 /**
@@ -807,7 +879,7 @@ journal_write_block (journal_t *journal, uint32_t logical_idx, void *data)
     }
 
   offset = journal_map_offset (journal, logical_idx);
-  err = store_write (store, offset, data, block_size, &written_amount);
+  err = store_write (journal->log_store, offset, data, block_size, &written_amount);
 
   if (err)
     {
@@ -849,7 +921,7 @@ journal_read_block (journal_t *journal, uint32_t logical_idx, void *out_buf)
     }
 
   offset = journal_map_offset (journal, logical_idx);
-  err = store_read (store, offset, block_size, &read_buf, &read_amount);
+  err = store_read (journal->log_store, offset, block_size, &read_buf, &read_amount);
 
   if (err)
     return err;
@@ -886,7 +958,10 @@ journal_load_superblock (journal_t *journal)
     return ENOMEM;
 
   /* journal_read_block handles all the store_read/vm_deallocate logic internally */
-  err = journal_read_block (journal, 0, buf);
+  if (journal->map.inode)
+    err = journal_read_block (journal, 0, buf);
+  else
+    err = journal_read_external_super (sblock, block_size, buf);
 
   if (err)
     {
@@ -897,6 +972,8 @@ journal_load_superblock (journal_t *journal)
 
   /* Interpret as JBD2 Superblock and verify */
   jsb = (journal_superblock_t *) buf;
+  if (!journal->map.inode)
+    journal->map.total_blocks = be32toh (jsb->s_maxlen);
   uint32_t magic = be32toh (jsb->s_header[0]);
   uint32_t type = be32toh (jsb->s_header[1]);
 
@@ -985,7 +1062,7 @@ static inline uint32_t
 journal_next_block_would_be (const journal_t *journal)
 {
   uint32_t next = journal->j_head + 1;
-  if (next > journal->j_last)
+  if (next < journal->j_first || next > journal->j_last)
     next = journal->j_first;
   return next;
 }
@@ -1527,7 +1604,7 @@ journal_write_tail_locked (journal_t *journal)
   journal->j_tail_writing = 1;
 
   JOURNAL_UNLOCK (journal);
-  flush_to_disk ("checkpoint home writes");
+  flush_to_disk (store, "checkpoint home writes");
   JOURNAL_LOCK (journal);
 
   oldest = journal_get_oldest_transaction_locked (journal);
@@ -1540,7 +1617,7 @@ journal_write_tail_locked (journal_t *journal)
   if (!err)
     {
       JOURNAL_UNLOCK (journal);
-      flush_to_disk ("checkpoint tail");
+      flush_to_disk (journal->log_store, "checkpoint tail");
       JOURNAL_LOCK (journal);
       while (retired)
 	{
@@ -3106,8 +3183,12 @@ journal_commit_running_transaction_locked (journal_t *journal)
   if (err)
     goto abort_commit;
 
-  /* Ensure Data is on disk */
-  flush_to_disk ("transaction payload");
+  if (journal->log_store != store)
+    err = store_sync (store);
+  if (!err)
+    err = store_sync (journal->log_store);
+  if (err)
+    goto abort_commit;
 
   commit_loc = journal_next_log_block_safe (journal);
   err = journal_write_commit_record (journal, txn, commit_loc);
@@ -3135,7 +3216,9 @@ journal_commit_running_transaction_locked (journal_t *journal)
   JOURNAL_UNLOCK (journal);
 
   /* Ensure Commit is persistent */
-  flush_to_disk ("transaction commit");
+  err = store_sync (journal->log_store);
+  if (err)
+    goto abort_commit;
 
   /* The WAL barrier is crossed! Tell the Pager it can write safely!
      The write-hazard path reads the state under the lock.  */
@@ -3352,6 +3435,15 @@ journal_superblock_state (const journal_superblock_t *jsb, off_t file_size)
 enum journal_state
 journal_check (struct node *journal_inode)
 {
+  if (external_journal_store)
+    {
+      journal_superblock_t external_super[block_size / sizeof (journal_superblock_t)];
+      error_t err = journal_read_external_super (sblock, block_size, external_super);
+      if (err)
+	return JOURNAL_NEEDS_REPLAY;
+      return journal_superblock_state (external_super, external_journal_store->size);
+    }
+
   journal_superblock_t *jsb = NULL;
   enum journal_state state = JOURNAL_NEEDS_REPLAY;
   block_t phys = 0;
@@ -3389,16 +3481,16 @@ journal_create (struct node *journal_inode)
   j->j_wait_clock = clock_gettime (CLOCK_MONOTONIC, &now) == 0
     ? CLOCK_MONOTONIC : CLOCK_REALTIME;
 
-  init_map (j, journal_inode);
+  j->log_store = external_journal_store ? external_journal_store : store;
+  if (journal_inode)
+    {
+      init_map (j, journal_inode);
+      diskfs_nref (journal_inode);
+    }
+  if (journal_load_superblock (j))
+    ext2_panic ("[JOURNAL] Failed to load superblock!");
 
-  /* Take ownership of the inode ref */
-  diskfs_nref (journal_inode);
-
-  /* Set generic defaults (Will be overwritten by Superblock read later) */
-  j->j_first = 1;		/* Skip SB block by default */
-  j->j_last = j->map.total_blocks - 1;
   uint32_t total_len = j->j_last - j->j_first;
-  j->j_free = total_len;
 
   j->j_max_transaction_buffers = total_len / JRNL_MAX_TRANS_RATIO;
   if (j->j_max_transaction_buffers < JRNL_MIN_BATCH_BLOCKS)
@@ -3417,9 +3509,6 @@ journal_create (struct node *journal_inode)
       || !journal_sweep_scratch)
     ext2_panic ("No RAM for commit buffers!");
 
-  if (journal_load_superblock (j) != 0)
-    ext2_panic ("[JOURNAL] Failed to load superblock!");
-
   /* The commits write revoke records, which a journal implementation
      that does not know them must not replay.  journal_check has made
      sure this is a V2 superblock.  */
@@ -3435,7 +3524,7 @@ journal_create (struct node *journal_inode)
 	htobe32 (incompat | JBD2_FEATURE_INCOMPAT_REVOKE);
       if (journal_write_superblock (j))
 	ext2_panic ("[JOURNAL] Cannot write the journal superblock!");
-      flush_to_disk ("journal feature update");
+      flush_to_disk (j->log_store, "journal feature update");
     }
   j->j_last_committed_tid = j->j_transaction_sequence - 1;
   j->j_released_tid = j->j_last_committed_tid;
@@ -3553,7 +3642,7 @@ journal_quiesce_checkpoints (journal_t *journal)
       return 0;
     }
 
-  flush_to_disk ("final checkpoint home writes");
+  flush_to_disk (store, "final checkpoint home writes");
 
   /* Now safe to clear the list and write s_start = 0 to the JBD2 superblock */
   err = journal_clear_checkpoint_list_locked (journal);
@@ -4391,7 +4480,7 @@ diskfs_journal_shutdown (void)
   __atomic_store_n (&ext2_journal, NULL, __ATOMIC_RELEASE);
   JOURNAL_UNLOCK (journal);
 
-  flush_to_disk ("empty journal superblock");
+  flush_to_disk (journal->log_store, "empty journal superblock");
   ext2_clear_needs_recovery ();
   journal_free_resources (journal);
 }

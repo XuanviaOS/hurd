@@ -240,6 +240,22 @@ file_pager_read_page (struct node *node, vm_offset_t page,
   STAT_INC (file_pageins);
 
   *writelock = 0;
+  const unsigned char *data = diskfs_node_disknode (node)->inline_data;
+  if (data)
+    {
+      if (page != 0 || !node->allocsize)
+	return EIO;
+      *buf = get_page_buf ();
+      if (!*buf)
+	return ENOMEM;
+      STAT_INC (file_pagein_alloced_bufs);
+      size_t length = S_ISDIR (node->dn_stat.st_mode) ? block_size
+	: node->dn_stat.st_size;
+      memcpy (*buf, data, length);
+      memset (*buf + length, 0, vm_page_size - length);
+      *writelock = 1;
+      return 0;
+    }
 
   if (page >= node->allocsize)
     {
@@ -503,8 +519,7 @@ file_pager_write_pages (struct node *node,
 	err = werr;
 
       pthread_rwlock_unlock (lock);
-      /* Advance only by what we actually enumerated and flushed.  */
-      done += built;
+      done += pb.offs;
 
       /* Stop on error. */
       if (err)
@@ -525,6 +540,19 @@ file_pager_write_pages (struct node *node,
       *written = w;
     }
 
+  return err;
+}
+
+static error_t
+remember_writeback_error (struct node *node, error_t err)
+{
+  if (err)
+    {
+      error_t expected = 0;
+      __atomic_compare_exchange_n (&diskfs_node_disknode (node)->writeback_error,
+				   &expected, err, 0, __ATOMIC_RELAXED,
+				   __ATOMIC_RELAXED);
+    }
   return err;
 }
 
@@ -579,13 +607,15 @@ file_pager_write_page (struct node *node, vm_offset_t offset, void *buf)
 	break;
       /* pager_unlock_page etc. have allocated it */
       assert_backtrace (block);
-      pending_blocks_add (&pb, block);
+      err = pending_blocks_add (&pb, block);
+      if (err)
+	break;
       offset += block_size;
       left -= block_size;
     }
 
   if (!err)
-    pending_blocks_write (&pb);
+    err = pending_blocks_write (&pb);
 
   pthread_rwlock_unlock (&diskfs_node_disknode (node)->alloc_lock);
 
@@ -736,7 +766,9 @@ pager_write_page (struct user_pager_info *pager, vm_offset_t page,
   if (pager->type == DISK)
     return disk_pager_write_page (page, (void *)buf);
   else
-    return file_pager_write_page (pager->node, page, (void *)buf);
+    return remember_writeback_error (pager->node,
+				     file_pager_write_page (pager->node, page,
+							    (void *) buf));
 }
 
 void
@@ -967,6 +999,20 @@ diskfs_file_update (struct node *node, int wait)
   txn = diskfs_journal_start_transaction ();
   diskfs_node_update (node, wait);
   diskfs_journal_stop_transaction (txn);
+}
+
+error_t
+diskfs_file_sync_data (struct node *node)
+{
+  error_t err = __atomic_load_n (&diskfs_node_disknode (node)->writeback_error,
+				 __ATOMIC_RELAXED);
+  if (err || diskfs_readonly)
+    return err;
+
+  err = store_sync (store);
+  if (!ext2_journal && (err == EOPNOTSUPP || err == D_INVALID_OPERATION))
+    return 0;
+  return err;
 }
 
 /* Invalidate any pager data associated with NODE.  */

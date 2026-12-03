@@ -430,6 +430,7 @@ struct ext4_xattr_search
   size_t capacity;
   size_t length;
   int found;
+  const unsigned char **inline_data;
 };
 
 static error_t
@@ -466,7 +467,19 @@ ext4_scan_xattrs (const char *base, size_t start, size_t size,
 	    values_start = value_offset;
 	}
 
-      if (search && search->name)
+      if (search && search->inline_data)
+	{
+	  if (entry->e_name_index == 7 && entry->e_name_len == 4
+	      && !memcmp (entry->e_name, "data", 4))
+	    {
+	      if (search->found)
+		return EIO;
+	      search->found = 1;
+	      search->length = value_length;
+	      *search->inline_data = (const unsigned char *) base + value_offset;
+	    }
+	}
+      else if (search && search->name)
 	{
 	  size_t length = search->capacity;
 	  error_t err = xattr_entry_get ((void *) base, entry, search->name,
@@ -553,10 +566,30 @@ ext4_xattr_inline_area (const struct ext2_inode *inode, size_t *start)
 }
 
 error_t
+ext4_inline_payload (const struct ext2_inode *inode,
+		     const unsigned char **data, size_t *length)
+{
+  size_t start;
+  error_t err = ext4_xattr_inline_area (inode, &start);
+  if (err || start == global_inode_size)
+    return err ?: EIO;
+
+  struct ext4_xattr_search search = { .inline_data = data };
+  err = ext4_scan_xattrs ((const char *) inode + start, 0,
+			 global_inode_size - start, &search);
+  if (err || !search.found)
+    return err ?: EIO;
+  *length = search.length;
+  return 0;
+}
+
+error_t
 ext4_read_xattrs (const struct ext2_inode *inode, const char *name,
 		  char *buffer, size_t *length)
 {
-  struct ext4_xattr_search search = { name, buffer, buffer ? *length : 0, 0, 0 };
+  struct ext4_xattr_search search = {
+    .name = name, .buffer = buffer, .capacity = buffer ? *length : 0
+  };
   size_t start;
   error_t err = ext4_xattr_inline_area (inode, &start);
   if (err)

@@ -171,9 +171,11 @@ struct disknode
   /* Random extra info used by the ext2 routines.  */
   struct ext2_inode_info info;
   uint32_t info_i_translator;	/* That struct from Linux source lacks this. */
+  unsigned char *inline_data;
 
   /* This file's pager.  */
   struct pager *pager;
+  error_t writeback_error;
 
   /* True if the last page of the file has been made writable, but is only
      partially allocated.  */
@@ -530,6 +532,11 @@ extern uint32_t ext4_update_inode_checksum (struct ext2_inode *, uint32_t);
 extern void ext2_set_inode_blocks (struct ext2_inode *, uint64_t);
 extern error_t ext4_read_xattrs (const struct ext2_inode *, const char *,
 				char *, size_t *);
+extern error_t ext4_inline_payload (const struct ext2_inode *,
+				    const unsigned char **, size_t *);
+extern error_t ext4_inline_directory (struct node *, const unsigned char *,
+				      size_t, const unsigned char *, size_t,
+				      unsigned char *);
 extern error_t ext4_check_directory_block (struct node *, const void *,
 					  vm_offset_t);
 #define EXT4_DIR_TAIL_SIZE 12

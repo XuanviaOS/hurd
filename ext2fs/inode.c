@@ -63,6 +63,8 @@ diskfs_user_make_node (struct node **npp, struct lookup_context *ctx)
   dn->dirents = 0;
   dn->dir_idx = 0;
   dn->pager = 0;
+  dn->writeback_error = 0;
+  dn->inline_data = NULL;
   dn->on_orphan_list = 0;
   dn->orphan_prev = NULL;
   dn->orphan_next = NULL;
@@ -88,6 +90,7 @@ diskfs_node_norefs (struct node *np)
   ext2_discard_prealloc (np);
   if (diskfs_node_disknode (np)->dirents)
     free (diskfs_node_disknode (np)->dirents);
+  free (diskfs_node_disknode (np)->inline_data);
   assert_backtrace (!diskfs_node_disknode (np)->pager);
 
   /* Move any pending writes of indirect blocks.  */
@@ -162,6 +165,44 @@ ext2_has_extra_inodes (struct ext2_super_block *sb)
 }
 
 
+static error_t
+ext4_read_inline_inode (struct node *node, const struct ext2_inode *inode)
+{
+  const unsigned char *tail;
+  size_t tail_size;
+  error_t err = ext4_inline_payload (inode, &tail, &tail_size);
+  if (err)
+    return err;
+
+  size_t head_size = sizeof inode->i_block;
+  size_t capacity = head_size + tail_size;
+  uint64_t size = node->dn_stat.st_size;
+  int directory = S_ISDIR (node->dn_stat.st_mode);
+  if (directory ? size != capacity
+		: (!S_ISREG (node->dn_stat.st_mode) || size > capacity))
+    return EIO;
+
+  unsigned char *data = calloc (1, directory ? block_size : (size ?: 1));
+  if (!data)
+    return ENOMEM;
+  if (directory)
+    err = ext4_inline_directory (node, (const void *) inode->i_block,
+				 head_size, tail, tail_size, data);
+  else
+    {
+      memcpy (data, inode->i_block, size < head_size ? size : head_size);
+      if (size > head_size)
+	memcpy (data + head_size, tail, size - head_size);
+    }
+  if (err)
+    {
+      free (data);
+      return err;
+    }
+  diskfs_node_disknode (node)->inline_data = data;
+  return 0;
+}
+
 /* The user must define this function if she wants to use the node
    cache.  Read stat information out of the on-disk node.  */
 error_t
@@ -318,7 +359,8 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
       size |= (uint64_t) le32toh (di->i_size_high) << 32;
       if (size > ((uint64_t) UINT32_MAX + 1) * block_size
 	  || size > (vm_offset_t) -1 - (block_size - 1)
-	  || (S_ISDIR (st->st_mode) && (size > INT32_MAX / 4 || !size || size % block_size)))
+	  || (S_ISDIR (st->st_mode) && !(info->i_flags & EXT4_INLINE_DATA_FL)
+	      && (size > INT32_MAX / 4 || !size || size % block_size)))
 	{
 	  err = EFBIG;
 	  goto invalid_inode;
@@ -398,6 +440,17 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
   else
     dn->info_i_translator = 0;
 
+  if (info->i_flags & EXT4_INLINE_DATA_FL)
+    {
+      if (!ext4_metadata_csum)
+	{
+	  err = EOPNOTSUPP;
+	  goto invalid_inode;
+	}
+      err = ext4_read_inline_inode (np, di);
+      if (err)
+	goto invalid_inode;
+    }
   dino_deref (di);
   diskfs_end_catch_exception ();
 

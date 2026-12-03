@@ -168,10 +168,12 @@ get_hypermetadata (void)
 	: ext4_crc32c (UINT32_MAX, sblock->s_uuid, sizeof sblock->s_uuid);
       compat_supported |= EXT4_FEATURE_COMPAT_ORPHAN_FILE;
       incompat_supported |= EXT4_FEATURE_INCOMPAT_64BIT
-	| EXT4_FEATURE_INCOMPAT_FLEX_BG | EXT4_FEATURE_INCOMPAT_CSUM_SEED;
+	| EXT4_FEATURE_INCOMPAT_FLEX_BG | EXT4_FEATURE_INCOMPAT_CSUM_SEED
+	| EXT4_FEATURE_INCOMPAT_INLINE_DATA;
       ro_compat_supported |= EXT4_FEATURE_RO_COMPAT_HUGE_FILE
 	| EXT4_FEATURE_RO_COMPAT_DIR_NLINK | EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE
-	| EXT4_FEATURE_RO_COMPAT_METADATA_CSUM | EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT;
+	| EXT4_FEATURE_RO_COMPAT_METADATA_CSUM | EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT
+	| EXT4_FEATURE_RO_COMPAT_BIGALLOC;
     }
 
   if (compat & ~compat_supported || incompat & ~incompat_supported
@@ -221,8 +223,11 @@ get_hypermetadata (void)
 		  (store->size & ((1 << log2_dev_blocks_per_fs_block) - 1)),
 		  store->block_size, block_size);
 
-  if (le32toh (sblock->s_log_frag_size) != block_log)
-    ext2_panic ("fragments or clusters distinct from filesystem blocks are unsupported");
+  int bigalloc = (ro_compat & EXT4_FEATURE_RO_COMPAT_BIGALLOC) != 0;
+  uint32_t cluster_log = le32toh (sblock->s_log_frag_size);
+  if (bigalloc ? (cluster_log < block_log || cluster_log > 19)
+               : cluster_log != block_log)
+    ext2_panic ("unsupported ext4 cluster or fragment size");
   frag_size = block_size;
   frags_per_block = 1;
 
@@ -235,9 +240,18 @@ get_hypermetadata (void)
     ext2_panic ("unsupported inode size %u", inode_size);
   inodes_per_block = block_size / inode_size;
 
-  if ((compat & EXT3_FEATURE_COMPAT_HAS_JOURNAL)
-      && (!le32toh (sblock->s_journal_inum) || le32toh (sblock->s_journal_dev)))
-    ext2_panic ("only internal journals are supported");
+  if (external_journal_store)
+    {
+      if (!(compat & EXT3_FEATURE_COMPAT_HAS_JOURNAL) || sblock->s_journal_inum)
+	ext2_panic ("--journal-store requires an external journal filesystem");
+      char journal_super[block_size];
+      error_t err = journal_read_external_super (sblock, block_size, journal_super);
+      if (err)
+	ext2_panic ("invalid external journal: %s", strerror (err));
+    }
+  else if ((compat & EXT3_FEATURE_COMPAT_HAS_JOURNAL)
+	   && (!sblock->s_journal_inum || sblock->s_journal_dev))
+    ext2_panic ("external journals require --journal-store=TYPE:NAME");
   if ((incompat & EXT3_FEATURE_INCOMPAT_RECOVER)
       && !(compat & EXT3_FEATURE_COMPAT_HAS_JOURNAL))
     ext2_panic ("filesystem needs recovery but lacks a journal");
@@ -257,15 +271,25 @@ get_hypermetadata (void)
 	}
     }
 
+  if (bigalloc || (incompat & EXT4_FEATURE_INCOMPAT_INLINE_DATA))
+    {
+      ext2_warning ("mounted read-only because ext4 %s allocation is not supported for writes",
+		    bigalloc ? "bigalloc" : "inline_data");
+      diskfs_readonly = diskfs_hard_readonly = 1;
+    }
+
   blocks = le32toh (sblock->s_blocks_count);
   blocks_per_group = le32toh (sblock->s_blocks_per_group);
   inodes_per_group = le32toh (sblock->s_inodes_per_group);
   uint32_t first_data_block = le32toh (sblock->s_first_data_block);
-  if (first_data_block != (block_size == EXT2_MIN_BLOCK_SIZE)
+  uint32_t clusters_per_group = bigalloc ? le32toh (sblock->s_frags_per_group)
+    : blocks_per_group;
+  if (first_data_block != (!bigalloc && block_size == EXT2_MIN_BLOCK_SIZE)
       || blocks <= first_data_block
-      || !blocks_per_group || blocks_per_group > block_size * 8
+      || !clusters_per_group || clusters_per_group > block_size * 8
+      || blocks_per_group != (uint64_t) clusters_per_group << (cluster_log - block_log)
       || !inodes_per_group || inodes_per_group > block_size * 8
-      || (ext4_metadata_csum && (blocks_per_group % 8 || inodes_per_group % 8))
+      || (ext4_metadata_csum && (clusters_per_group % 8 || inodes_per_group % 8))
       || inodes_per_group % inodes_per_block)
     ext2_panic ("invalid block or inode group geometry");
 
